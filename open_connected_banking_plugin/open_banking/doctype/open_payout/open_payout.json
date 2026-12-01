@@ -1,0 +1,276 @@
+{
+ "actions": [],
+ "allow_bulk_edit": 1,
+ "allow_rename": 1,
+ "autoname": "format:OPEN-PAY-{#####}",
+ "creation": "2026-10-09 17:36:33.370293",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "open_bank_account",
+  "account_number_masked",
+  "partner_bank_id",
+  "company",
+  "currency",
+  "transaction_type",
+  "environment",
+  "column_break_1",
+  "status",
+  "total_amount",
+  "payout_count",
+  "successful_payouts",
+  "merchant_transfer_batch_id",
+  "lines_section",
+  "payout_lines",
+  "bills",
+  "audit_section",
+  "initiated_by",
+  "initiated_at",
+  "request_sent_at",
+  "submitted_by",
+  "submitted_at",
+  "last_checked_at",
+  "error_message"
+ ],
+ "fields": [
+  {
+   "fieldname": "open_bank_account",
+   "fieldtype": "Link",
+   "in_list_view": 0,
+   "in_standard_filter": 1,
+   "label": "Debit Account",
+   "options": "Open Bank Account",
+   "reqd": 1
+  },
+  {
+   "fetch_from": "open_bank_account.account_number_masked",
+   "fieldname": "account_number_masked",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Account No.",
+   "read_only": 1
+  },
+  {
+   "fetch_from": "open_bank_account.partner_bank_id",
+   "fieldname": "partner_bank_id",
+   "fieldtype": "Int",
+   "label": "Partner Bank Id",
+   "read_only": 1
+  },
+  {
+   "fetch_from": "open_bank_account.company",
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "hidden": 1,
+   "label": "Company",
+   "options": "Company",
+   "read_only": 1
+  },
+  {
+   "fetch_from": "open_bank_account.currency",
+   "fieldname": "currency",
+   "fieldtype": "Link",
+   "hidden": 1,
+   "label": "Currency",
+   "options": "Currency",
+   "read_only": 1
+  },
+  {
+   "fieldname": "transaction_type",
+   "fieldtype": "Select",
+   "label": "Transaction Type",
+   "options": "NEFT\nRTGS\nIMPS\nICICI To ICICI\nICICI Own Account",
+   "reqd": 1
+  },
+  {
+   "fieldname": "environment",
+   "fieldtype": "Data",
+   "in_list_view": 0,
+   "label": "Environment",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "Draft",
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Status",
+   "no_copy": 1,
+   "options": "Draft\nInitiating\nAwaiting OTP\nSubmitting\nSubmitted\nCompleted\nPartially Completed\nFailed\nNeeds Review\nCancelled",
+   "read_only": 1
+  },
+  {
+   "fieldname": "total_amount",
+   "fieldtype": "Currency",
+   "in_list_view": 1,
+   "label": "Total Amount",
+   "options": "currency",
+   "read_only": 1
+  },
+  {
+   "fieldname": "payout_count",
+   "fieldtype": "Int",
+   "in_list_view": 1,
+   "label": "Payout Count",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "successful_payouts",
+   "fieldtype": "Int",
+   "in_list_view": 1,
+   "label": "Successful Payouts",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "merchant_transfer_batch_id",
+   "fieldtype": "Data",
+   "label": "Batch ID",
+   "no_copy": 1,
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "lines_section",
+   "fieldtype": "Section Break",
+   "label": "Payout Lines"
+  },
+  {
+   "fieldname": "payout_lines",
+   "fieldtype": "Table",
+   "label": "Payout Lines",
+   "options": "Open Payout Line",
+   "reqd": 1
+  },
+  {
+   "fieldname": "bills",
+   "fieldtype": "Table",
+   "label": "Bills in this Payout",
+   "no_copy": 1,
+   "options": "Open Payout Bill",
+   "read_only": 1
+  },
+  {
+   "collapsible": 1,
+   "fieldname": "audit_section",
+   "fieldtype": "Section Break",
+   "label": "Audit"
+  },
+  {
+   "fieldname": "initiated_by",
+   "fieldtype": "Link",
+   "label": "Initiated By",
+   "no_copy": 1,
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "initiated_at",
+   "fieldtype": "Datetime",
+   "label": "Initiated At",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "request_sent_at",
+   "fieldtype": "Datetime",
+   "hidden": 1,
+   "label": "Request Sent At",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "submitted_by",
+   "fieldtype": "Link",
+   "label": "Submitted By",
+   "no_copy": 1,
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "submitted_at",
+   "fieldtype": "Datetime",
+   "label": "Submitted At",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_checked_at",
+   "fieldtype": "Datetime",
+   "label": "Last Checked At",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "error_message",
+   "fieldtype": "Small Text",
+   "label": "Error Message",
+   "no_copy": 1,
+   "read_only": 1
+  }
+ ],
+ "grid_page_length": 50,
+ "index_web_pages_for_search": 1,
+ "links": [],
+ "modified": "2026-12-21 16:10:00.000000",
+ "modified_by": "Administrator",
+ "module": "Open Banking",
+ "name": "Open Payout",
+ "naming_rule": "Expression",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Open Payout Maker",
+   "write": 1
+  },
+  {
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Open Payout Approver",
+   "write": 1
+  },
+  {
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Open Payout Viewer"
+  },
+  {
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Accounts Manager"
+  },
+  {
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager"
+  }
+ ],
+ "row_format": "Dynamic",
+ "rows_threshold_for_grid_search": 20,
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}

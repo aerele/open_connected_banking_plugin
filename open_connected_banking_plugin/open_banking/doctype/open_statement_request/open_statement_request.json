@@ -1,0 +1,249 @@
+{
+ "actions": [],
+ "allow_bulk_edit": 1,
+ "allow_rename": 1,
+ "autoname": "format:OPEN-STMT-{#####}",
+ "creation": "2026-10-09 12:19:13.222215",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "request_id",
+  "open_bank_account",
+  "erp_bank_account",
+  "account_number_masked",
+  "from_date",
+  "to_date",
+  "status",
+  "column_break_1",
+  "requested_at",
+  "completed_at",
+  "requested_by",
+  "retry_count",
+  "error_message",
+  "summary_section",
+  "mode",
+  "lines_fetched",
+  "statement_net_amount",
+  "column_break_2",
+  "lines_imported",
+  "lines_skipped",
+  "lines_failed",
+  "closing_balance",
+  "lines_section",
+  "statement_lines"
+ ],
+ "fields": [
+  {
+   "fieldname": "request_id",
+   "fieldtype": "Data",
+   "label": "Request ID",
+   "read_only": 1
+  },
+  {
+   "fieldname": "open_bank_account",
+   "fieldtype": "Link",
+   "in_list_view": 0,
+   "in_standard_filter": 1,
+   "label": "Open Bank Account",
+   "options": "Open Bank Account",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fetch_from": "open_bank_account.erp_bank_account",
+   "fieldname": "erp_bank_account",
+   "fieldtype": "Link",
+   "hidden": 1,
+   "label": "ERPNext Bank Account",
+   "options": "Bank Account",
+   "read_only": 1
+  },
+  {
+   "fetch_from": "open_bank_account.account_number_masked",
+   "fieldname": "account_number_masked",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Account No.",
+   "read_only": 1
+  },
+  {
+   "fieldname": "from_date",
+   "fieldtype": "Date",
+   "in_list_view": 1,
+   "label": "From Date",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "to_date",
+   "fieldtype": "Date",
+   "in_list_view": 1,
+   "label": "To Date",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "default": "Pending",
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Status",
+   "options": "Pending\nCompleted\nFailed",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "requested_at",
+   "fieldtype": "Datetime",
+   "in_list_view": 1,
+   "label": "Requested At",
+   "read_only": 1
+  },
+  {
+   "fieldname": "completed_at",
+   "fieldtype": "Datetime",
+   "label": "Ready At",
+   "read_only": 1
+  },
+  {
+   "fieldname": "requested_by",
+   "fieldtype": "Link",
+   "label": "Requested By",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "retry_count",
+   "fieldtype": "Int",
+   "label": "Retry Count",
+   "read_only": 1
+  },
+  {
+   "fieldname": "error_message",
+   "fieldtype": "Small Text",
+   "label": "Last Error",
+   "read_only": 1
+  },
+  {
+   "collapsible": 1,
+   "fieldname": "summary_section",
+   "fieldtype": "Section Break",
+   "label": "Import Summary"
+  },
+  {
+   "description": "Async = HDFC (request, then poll).",
+   "fieldname": "mode",
+   "fieldtype": "Select",
+   "label": "Mode",
+   "options": "\nInline\nAsync",
+   "read_only": 1
+  },
+  {
+   "fieldname": "lines_fetched",
+   "fieldtype": "Int",
+   "in_list_view": 1,
+   "label": "Lines Fetched",
+   "read_only": 1
+  },
+  {
+   "fieldname": "statement_net_amount",
+   "fieldtype": "Currency",
+   "label": "Statement Net Amount",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_2",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "lines_imported",
+   "fieldtype": "Int",
+   "in_list_view": 1,
+   "label": "Lines Imported",
+   "read_only": 1
+  },
+  {
+   "description": "Already imported earlier (duplicates).",
+   "fieldname": "lines_skipped",
+   "fieldtype": "Int",
+   "label": "Lines Skipped",
+   "read_only": 1
+  },
+  {
+   "fieldname": "lines_failed",
+   "fieldtype": "Int",
+   "label": "Lines Failed",
+   "read_only": 1
+  },
+  {
+   "fieldname": "closing_balance",
+   "fieldtype": "Currency",
+   "label": "Closing Balance",
+   "read_only": 1
+  },
+  {
+   "fieldname": "lines_section",
+   "fieldtype": "Section Break",
+   "label": "Lines"
+  },
+  {
+   "cannot_add_rows": 1,
+   "cannot_delete_rows": 1,
+   "fieldname": "statement_lines",
+   "fieldtype": "Table",
+   "label": "Statement Lines",
+   "no_copy": 1,
+   "options": "Open Statement Line",
+   "read_only": 0
+  }
+ ],
+ "grid_page_length": 50,
+ "in_create": 1,
+ "index_web_pages_for_search": 1,
+ "links": [],
+ "modified": "2026-12-21 16:20:00.000000",
+ "modified_by": "Administrator",
+ "module": "Open Banking",
+ "name": "Open Statement Request",
+ "naming_rule": "Expression",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "write": 1
+  },
+  {
+   "create": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Accounts Manager",
+   "write": 1
+  },
+  {
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Accounts User"
+  }
+ ],
+ "row_format": "Dynamic",
+ "rows_threshold_for_grid_search": 20,
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

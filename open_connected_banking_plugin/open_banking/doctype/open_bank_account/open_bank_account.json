@@ -1,0 +1,235 @@
+{
+ "actions": [],
+ "allow_bulk_edit": 1,
+ "allow_rename": 1,
+ "autoname": "field:open_bank_account_id",
+ "creation": "2026-10-09 12:08:50.553459",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "display_name",
+  "account_name",
+  "account_number_masked",
+  "ifsc",
+  "bank_label",
+  "column_break_1",
+  "status",
+  "is_sandbox",
+  "is_active_in_open",
+  "erp_bank_account",
+  "company",
+  "currency",
+  "balance_section",
+  "balance",
+  "balance_refreshed_at",
+  "last_synced_at",
+  "system_section",
+  "open_bank_account_id",
+  "partner_bank_id",
+  "identifier",
+  "redirect_url"
+ ],
+ "fields": [
+  {
+   "fieldname": "display_name",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Account",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "account_name",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Account Name",
+   "read_only": 1
+  },
+  {
+   "fieldname": "account_number_masked",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Account No.",
+   "read_only": 1
+  },
+  {
+   "fieldname": "ifsc",
+   "fieldtype": "Data",
+   "label": "IFSC",
+   "read_only": 1
+  },
+  {
+   "fieldname": "bank_label",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Bank",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "status",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Connection Status",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "is_sandbox",
+   "fieldtype": "Check",
+   "in_standard_filter": 1,
+   "label": "Sandbox Account",
+   "read_only": 1
+  },
+  {
+   "default": "1",
+   "description": "Unticked when Open no longer returns this account. Records are never deleted.",
+   "fieldname": "is_active_in_open",
+   "fieldtype": "Check",
+   "in_standard_filter": 1,
+   "label": "Present in Open",
+   "read_only": 1
+  },
+  {
+   "description": "Choose the ERPNext Bank Account (it carries the GL account) linked to this bank account.",
+   "fieldname": "erp_bank_account",
+   "fieldtype": "Link",
+   "label": "ERPNext Bank Account",
+   "options": "Bank Account"
+  },
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "hidden": 1,
+   "label": "Company",
+   "options": "Company",
+   "read_only": 1
+  },
+  {
+   "fieldname": "currency",
+   "fieldtype": "Link",
+   "hidden": 1,
+   "label": "Currency",
+   "options": "Currency",
+   "read_only": 1
+  },
+  {
+   "fieldname": "balance_section",
+   "fieldtype": "Section Break",
+   "label": "Balance"
+  },
+  {
+   "fieldname": "balance",
+   "fieldtype": "Currency",
+   "in_list_view": 1,
+   "label": "Balance",
+   "options": "currency",
+   "read_only": 1
+  },
+  {
+   "fieldname": "balance_refreshed_at",
+   "fieldtype": "Datetime",
+   "label": "Balance Refreshed At",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_synced_at",
+   "fieldtype": "Datetime",
+   "label": "Last Synced At",
+   "read_only": 1
+  },
+  {
+   "collapsible": 1,
+   "fieldname": "system_section",
+   "fieldtype": "Section Break",
+   "label": "System Info"
+  },
+  {
+   "fieldname": "open_bank_account_id",
+   "fieldtype": "Data",
+   "label": "Open Bank Account ID",
+   "read_only": 1,
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "partner_bank_id",
+   "fieldtype": "Int",
+   "label": "Partner Bank Id",
+   "read_only": 1
+  },
+  {
+   "fieldname": "identifier",
+   "fieldtype": "Data",
+   "label": "Identifier",
+   "read_only": 1
+  },
+  {
+   "fieldname": "redirect_url",
+   "fieldtype": "Small Text",
+   "label": "Account Linking URL",
+   "read_only": 1
+  }
+ ],
+ "grid_page_length": 50,
+ "index_web_pages_for_search": 1,
+ "links": [],
+ "modified": "2026-12-21 16:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Open Banking",
+ "name": "Open Bank Account",
+ "naming_rule": "By fieldname",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "write": 1
+  },
+  {
+   "create": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Accounts Manager",
+   "write": 1
+  },
+  {
+   "read": 1,
+   "report": 1,
+   "role": "Accounts User"
+  },
+  {
+   "read": 1,
+   "role": "Open Payout Maker"
+  },
+  {
+   "read": 1,
+   "role": "Open Payout Approver"
+  },
+  {
+   "read": 1,
+   "role": "Open Payout Viewer"
+  }
+ ],
+ "row_format": "Dynamic",
+ "rows_threshold_for_grid_search": 20,
+ "search_fields": "",
+ "show_title_field_in_link": 1,
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "display_name"
+}

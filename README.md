@@ -1,0 +1,97 @@
+### Open Connected Banking
+
+Open Connected Banking ([open.money](https://open.money)) for ERPNext. It syncs bank accounts and balances, imports bank statements into Bank Transaction, pays suppliers and employees from ERPNext over NEFT, RTGS or IMPS with an OTP approval, and reconciles those payments.
+
+The desk matches Open's own ERPNext app: the **Open Banking** sidebar with Payouts, Bank Accounts, Statement Requests, Payout Reconciliation, and Setup (Open Settings, API Audit Log).
+
+### Installation
+
+Requires ERPNext. HRMS is optional; you need it only to pay Expense Claims.
+
+```bash
+cd $PATH_TO_YOUR_BENCH
+bench get-app $URL_OF_THIS_REPO --branch develop
+bench --site <site> install-app open_connected_banking_plugin
+```
+
+### Setting up Open
+
+1. In the Open dashboard (app.open.money → Developer → API Keys), generate an access key and secret key.
+2. Ask your Open account manager to whitelist your server's public IP. Live keys only work from whitelisted IPs.
+3. In ERPNext, open **Open Settings** and enter the base URL (`https://banking-api.open.money`), the sub-merchant ID and both keys. Click **Test Connection**. Optionally set the **Default Transaction Type** for new payouts.
+4. Open **Open Bank Account** and click **Sync Accounts**. Link each account to an ERPNext **Bank Account** that is a company account with a GL account.
+
+### Roles
+
+| Role | Can |
+|---|---|
+| Open Payout Maker | Create payouts and send them to the bank. |
+| Open Payout Approver | Enter the OTP that approves a payout. Create Payment Entries for paid lines. |
+| Open Payout Viewer | Read payouts and the reconciliation report. |
+
+Makers and approvers can both cancel a payout while it is a Draft or Awaiting OTP; after submission it cannot be cancelled. The user who initiated a payout cannot approve it, even if they hold both roles. System Manager does not get these roles automatically.
+
+The Payment Entry for a paid line is posted as the approver, and ERPNext checks that they can read the document it pays. So makers and approvers also need read access to the source documents: Accounts User covers Purchase Invoices and Journal Entries, and Expense Claims need an HRMS role such as HR User. Without it, initiating or approving the payout stops before anything is sent to the bank.
+
+### How a payout works
+
+1. **Draft:** the maker adds Purchase Invoices, Expense Claims, Journal Entries or a group of bills, with the payee's ERPNext Bank Account. Only the masked account number is stored on the payout.
+2. **Initiate with Open:** the app checks that no other live payout already covers the same amount of each document, then sends the batch to the bank in a background job. The status becomes **Awaiting OTP**.
+3. **Enter OTP & Submit:** an approver enters the OTP. It is held in the cache for 10 minutes and never stored in the database. When the bank answers, the **Transfer Result** dialog shows each line's result and UTR.
+4. Paid lines get a submitted Payment Entry, with the bank's UTR as the reference number. Payouts still in progress are polled every 5 minutes.
+
+If the bank's answer is unclear (timeout, unknown status, a line missing from the response), the payout goes to **Needs Review**. It is never re-sent with a new batch ID, because the first request may have gone through. Check it with **Refresh Status**.
+
+Statuses: Draft, Initiating, Awaiting OTP, Submitting, Submitted, Completed, Partially Completed, Failed, Needs Review, Cancelled.
+
+### Statements and matching
+
+**Fetch Statement** imports bank lines as submitted Bank Transactions. Ranges longer than 29 days are split and fetched in the background. Lines already imported are skipped, so overlapping ranges are safe. Some banks (HDFC on Open) answer asynchronously; those requests stay Pending and are checked every 10 minutes for up to 24 hours.
+
+On a completed Open Statement Request, **Match by UTR** reconciles lines with Payment Entries that carry the same reference number and amount. Anything else can be matched in the Bank Reconciliation Tool.
+
+### Scheduled jobs
+
+| Every | Job |
+|---|---|
+| 5 minutes | Poll in-flight payouts |
+| 10 minutes | Poll pending statement requests |
+| Hour | Refresh balances |
+| Day | Sync accounts, delete old API logs |
+
+Scheduled sync runs only when **Enable Scheduled Sync** is checked in Open Settings. API logs older than **API Log Retention (days)** in Open Settings are deleted daily (0 keeps them).
+
+### Sandbox
+
+Open's sandbox uses the same base URL. Sandbox keys start with `sb_`, and responses are mocked, so no money moves. A site only accepts sandbox keys when its site config enables it:
+
+```bash
+bench --site <site> set-config open_sandbox_enabled 1
+```
+
+On such a site, Open Settings shows **Environment**; set it to Sandbox for `sb_` keys.
+
+With sandbox enabled you can:
+
+- link a sandbox account from the Open Bank Account list (**Link Sandbox Account**);
+- set **Sandbox Test Result** on a payout line: `SUCC_`, `FAIL_` or `PEND_` sets the outcome;
+- use OTPs `000001` to `000009` to get failed, pending, initiated, pending from bank, OTP initiated, sent to beneficiary, returned, invalid OTP and token expired.
+
+### Not in this version
+
+Open's webhooks (fund transfer, statement, beneficiary addition) are not handled yet; the app polls instead.
+
+### Development
+
+```bash
+cd apps/open_connected_banking_plugin
+pre-commit install
+bench --site <site> set-config allow_tests true
+bench --site <site> run-tests --app open_connected_banking_plugin
+```
+
+Tests use an in-memory fake of the Open API and make no network calls.
+
+### License
+
+MIT. Based on Open Financial Technologies' [open-connected-banking-erp-next-plugin](https://github.com/bankopen/open-connected-banking-erp-next-plugin), also MIT. See `NOTICE`.

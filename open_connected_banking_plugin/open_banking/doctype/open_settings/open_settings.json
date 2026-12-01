@@ -1,0 +1,163 @@
+{
+ "actions": [],
+ "allow_bulk_edit": 1,
+ "allow_rename": 1,
+ "creation": "2026-10-08 17:38:28.535456",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "connection_section",
+  "environment",
+  "base_url",
+  "sub_merchant_id",
+  "column_break_keys",
+  "access_key",
+  "secret_key",
+  "defaults_section",
+  "default_transaction_type",
+  "auto_sync_enabled",
+  "log_retention_days",
+  "logging_section",
+  "log_request_bodies",
+  "log_response_bodies",
+  "status_section",
+  "last_connection_status",
+  "last_connection_test"
+ ],
+ "fields": [
+  {
+   "fieldname": "connection_section",
+   "fieldtype": "Section Break",
+   "label": "Connection"
+  },
+  {
+   "default": "Production",
+   "description": "Base URL is the same for both. Only the key pair differs: sandbox keys start with sb_.",
+   "fieldname": "environment",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Environment",
+   "options": "Sandbox\nProduction",
+   "reqd": 1
+  },
+  {
+   "default": "https://banking-api.open.money",
+   "fieldname": "base_url",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Base URL",
+   "options": "URL",
+   "reqd": 1
+  },
+  {
+   "fieldname": "sub_merchant_id",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Sub-Merchant ID",
+   "reqd": 1
+  },
+  {
+   "fieldname": "column_break_keys",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "access_key",
+   "fieldtype": "Password",
+   "label": "Access Key",
+   "reqd": 1
+  },
+  {
+   "fieldname": "secret_key",
+   "fieldtype": "Password",
+   "label": "Secret Key",
+   "reqd": 1
+  },
+  {
+   "fieldname": "defaults_section",
+   "fieldtype": "Section Break",
+   "label": "Defaults"
+  },
+  {
+   "default": "IMPS",
+   "description": "Pre-filled on new payouts.",
+   "fieldname": "default_transaction_type",
+   "fieldtype": "Select",
+   "label": "Default Transaction Type",
+   "options": "NEFT\nRTGS\nIMPS\nICICI To ICICI\nICICI Own Account"
+  },
+  {
+   "default": "0",
+   "description": "Sync accounts daily and refresh balances hourly.",
+   "fieldname": "auto_sync_enabled",
+   "fieldtype": "Check",
+   "label": "Enable Scheduled Sync"
+  },
+  {
+   "default": "30",
+   "description": "Open API Log rows older than this are deleted daily. 0 keeps them forever.",
+   "fieldname": "log_retention_days",
+   "fieldtype": "Int",
+   "label": "API Log Retention (days)"
+  },
+  {
+   "fieldname": "logging_section",
+   "fieldtype": "Section Break",
+   "label": "Logging"
+  },
+  {
+   "default": "0",
+   "description": "Off by default. Keys, OTPs, tokens and account numbers are masked, but other fields (beneficiary names, IFSC, remarks, amounts) are stored as sent.",
+   "fieldname": "log_request_bodies",
+   "fieldtype": "Check",
+   "label": "Log Request Bodies"
+  },
+  {
+   "default": "0",
+   "description": "Off by default. Same masking as request bodies. Only turn these on while debugging, and keep Log retention days short.",
+   "fieldname": "log_response_bodies",
+   "fieldtype": "Check",
+   "label": "Log Response Bodies"
+  },
+  {
+   "fieldname": "status_section",
+   "fieldtype": "Section Break",
+   "label": "Connection Status"
+  },
+  {
+   "fieldname": "last_connection_status",
+   "fieldtype": "Data",
+   "label": "Last Test Result",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_connection_test",
+   "fieldtype": "Datetime",
+   "label": "Last Tested At",
+   "read_only": 1
+  }
+ ],
+ "grid_page_length": 50,
+ "index_web_pages_for_search": 1,
+ "issingle": 1,
+ "links": [],
+ "modified": "2026-12-21 16:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Open Banking",
+ "name": "Open Settings",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "print": 1,
+   "read": 1,
+   "role": "System Manager",
+   "write": 1
+  }
+ ],
+ "row_format": "Dynamic",
+ "rows_threshold_for_grid_search": 20,
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": []
+}

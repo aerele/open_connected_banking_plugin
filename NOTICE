@@ -1,0 +1,11 @@
+Open Connected Banking for ERPNext
+
+This app is a rewrite of open-connected-banking-erp-next-plugin by
+Open Financial Technologies Pvt Ltd:
+https://github.com/bankopen/open-connected-banking-erp-next-plugin
+
+That project is released under the MIT License, Copyright (c) 2026
+Open Financial Technologies Pvt Ltd. Its behaviour (status
+classification, partner-bank rules, statement windowing and payout
+flow) was used as the reference for this app. Both copyright notices
+are kept in license.txt.

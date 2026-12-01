@@ -1,0 +1,221 @@
+{
+ "actions": [],
+ "allow_bulk_edit": 1,
+ "allow_rename": 1,
+ "creation": "2026-10-09 17:36:33.011849",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "source_doctype",
+  "source_name",
+  "party_type",
+  "party",
+  "vendor_name",
+  "bill_summary",
+  "is_bill_payment",
+  "bill_group",
+  "beneficiary_bank_account",
+  "account_number_masked",
+  "ifsc",
+  "open_beneficiary_id",
+  "amount",
+  "remarks",
+  "test_prefix",
+  "result_section",
+  "status",
+  "bank_status_code",
+  "status_class",
+  "bank_txn_ref_id",
+  "merchant_txn_ref_id",
+  "open_txn_id",
+  "payment_entry",
+  "error_message"
+ ],
+ "fields": [
+  {
+   "fieldname": "source_doctype",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Source",
+   "options": "Purchase Invoice\nExpense Claim\nJournal Entry",
+   "reqd": 1
+  },
+  {
+   "fieldname": "source_name",
+   "fieldtype": "Dynamic Link",
+   "in_list_view": 1,
+   "label": "Source Document",
+   "options": "source_doctype",
+   "reqd": 0
+  },
+  {
+   "fieldname": "party_type",
+   "fieldtype": "Select",
+   "label": "Party Type",
+   "options": "\nSupplier\nEmployee",
+   "read_only": 1
+  },
+  {
+   "fieldname": "party",
+   "fieldtype": "Dynamic Link",
+   "label": "Party",
+   "options": "party_type",
+   "read_only": 1
+  },
+  {
+   "fieldname": "vendor_name",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Beneficiary Name"
+  },
+  {
+   "columns": 2,
+   "fieldname": "bill_summary",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Bills",
+   "read_only": 1
+  },
+  {
+   "fieldname": "is_bill_payment",
+   "fieldtype": "Check",
+   "hidden": 1,
+   "label": "Bill Payment",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "bill_group",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Bill Group",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "description": "The party's ERPNext Bank Account. The account number and IFSC are read from it.",
+   "fieldname": "beneficiary_bank_account",
+   "fieldtype": "Link",
+   "label": "Beneficiary Bank Account",
+   "options": "Bank Account"
+  },
+  {
+   "fieldname": "account_number_masked",
+   "fieldtype": "Data",
+   "label": "Beneficiary Account No.",
+   "read_only": 1
+  },
+  {
+   "fieldname": "ifsc",
+   "fieldtype": "Data",
+   "label": "Beneficiary IFSC",
+   "read_only": 1
+  },
+  {
+   "description": "Axis RIB (partner bank 103) only.",
+   "fieldname": "open_beneficiary_id",
+   "fieldtype": "Data",
+   "label": "Open Beneficiary ID"
+  },
+  {
+   "fieldname": "amount",
+   "fieldtype": "Currency",
+   "in_list_view": 1,
+   "label": "Amount",
+   "reqd": 1
+  },
+  {
+   "fieldname": "remarks",
+   "fieldtype": "Data",
+   "label": "Remarks"
+  },
+  {
+   "description": "Sandbox sites only: forces success, failure or pending at initiate. Ignored in Production.",
+   "fieldname": "test_prefix",
+   "fieldtype": "Select",
+   "label": "Sandbox Test Result",
+   "options": "\nSUCC_\nFAIL_\nPEND_"
+  },
+  {
+   "fieldname": "result_section",
+   "fieldtype": "Section Break",
+   "label": "Result from Open"
+  },
+  {
+   "fieldname": "status",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Status (from Open)",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "bank_status_code",
+   "fieldtype": "Data",
+   "label": "Bank Status Code",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "status_class",
+   "fieldtype": "Select",
+   "label": "Status Class",
+   "no_copy": 1,
+   "options": "\nIn Progress\nPaid\nFailed\nAction Needed\nReview\nCancelled",
+   "read_only": 1
+  },
+  {
+   "fieldname": "bank_txn_ref_id",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Bank Reference (UTR)",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "merchant_txn_ref_id",
+   "fieldtype": "Data",
+   "label": "Merchant Txn Ref Id",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "open_txn_id",
+   "fieldtype": "Data",
+   "label": "Open Txn Id",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "payment_entry",
+   "fieldtype": "Link",
+   "label": "Payment Entry",
+   "no_copy": 1,
+   "options": "Payment Entry",
+   "read_only": 1
+  },
+  {
+   "fieldname": "error_message",
+   "fieldtype": "Small Text",
+   "label": "Error Message",
+   "no_copy": 1,
+   "read_only": 1
+  }
+ ],
+ "grid_page_length": 50,
+ "index_web_pages_for_search": 1,
+ "istable": 1,
+ "links": [],
+ "modified": "2026-12-21 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Open Banking",
+ "name": "Open Payout Line",
+ "owner": "Administrator",
+ "permissions": [],
+ "row_format": "Dynamic",
+ "rows_threshold_for_grid_search": 20,
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": []
+}

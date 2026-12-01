@@ -1,0 +1,20 @@
+{
+ "app": "open_connected_banking_plugin",
+ "creation": "2026-12-21 12:00:00.000000",
+ "docstatus": 0,
+ "doctype": "Desktop Icon",
+ "hidden": 0,
+ "icon": "landmark",
+ "icon_type": "Link",
+ "idx": 0,
+ "label": "Open Banking",
+ "link_to": "Open Banking",
+ "link_type": "Workspace Sidebar",
+ "modified": "2026-12-21 12:00:00.000000",
+ "modified_by": "Administrator",
+ "name": "Open Banking",
+ "owner": "Administrator",
+ "restrict_removal": 0,
+ "roles": [],
+ "standard": 1
+}
