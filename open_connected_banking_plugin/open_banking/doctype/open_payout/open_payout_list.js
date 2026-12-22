@@ -15,6 +15,7 @@ frappe.listview_settings["Open Payout"] = {
 			Failed: "red",
 			"Needs Review": "red",
 			Cancelled: "gray",
+			Closed: "gray",
 		};
 		return [__(doc.status), colors[doc.status] || "gray", "status,=," + doc.status];
 	},

@@ -2,8 +2,14 @@
 // For license information, please see license.txt
 
 const OPEN_PAYOUT_API = "open_connected_banking_plugin.open_banking.api.";
-const OPEN_PAYOUT_TERMINAL = ["Draft", "Cancelled", "Completed", "Failed", "Partially Completed"];
-const OPEN_PAYOUT_IN_FLIGHT = ["Initiating", "Submitting"];
+const OPEN_PAYOUT_TERMINAL = [
+	"Draft",
+	"Cancelled",
+	"Completed",
+	"Failed",
+	"Partially Completed",
+	"Closed",
+];
 const BANK_RESULT_STATUSES = [
 	"Submitted",
 	"Completed",
@@ -11,7 +17,13 @@ const BANK_RESULT_STATUSES = [
 	"Failed",
 	"Needs Review",
 ];
-const OPEN_PAYOUT_SETTLED = ["Submitted", "Completed", "Partially Completed", "Needs Review"];
+const OPEN_PAYOUT_SETTLED = [
+	"Submitted",
+	"Completed",
+	"Partially Completed",
+	"Needs Review",
+	"Closed",
+];
 const OPEN_PAYOUT_COLORS = {
 	Draft: "gray",
 	Initiating: "orange",
@@ -23,6 +35,7 @@ const OPEN_PAYOUT_COLORS = {
 	Failed: "red",
 	"Needs Review": "red",
 	Cancelled: "gray",
+	Closed: "gray",
 };
 
 frappe.ui.form.on("Open Payout", {
@@ -108,7 +121,11 @@ frappe.ui.form.on("Open Payout", {
 				__("Actions")
 			);
 		}
-		if (!OPEN_PAYOUT_TERMINAL.includes(status) && !OPEN_PAYOUT_IN_FLIGHT.includes(status)) {
+		if (status === "Needs Review" && frappe.user.has_role("Open Payout Approver")) {
+			frm.add_custom_button(__("Close Payout"), () => open_payout.close(frm), __("Actions"));
+		}
+		// In flight too: the server answers "still running" until the call is stale, then reads the batch.
+		if (!OPEN_PAYOUT_TERMINAL.includes(status)) {
 			frm.add_custom_button(__("Refresh Status"), () =>
 				open_payout.call(frm, "refresh_status").then(() => {
 					if (BANK_RESULT_STATUSES.includes(frm.doc.status))
@@ -189,6 +206,27 @@ open_payout.call = function (frm, method, args) {
 		}
 		await frm.reload_doc();
 	});
+};
+
+open_payout.close = function (frm) {
+	const dialog = new frappe.ui.Dialog({
+		title: __("Close Payout"),
+		fields: [
+			{
+				fieldtype: "HTML",
+				options: `<p>${__(
+					"Close the payout only after the bank confirms which lines were not paid. Those lines release their invoices and claims, so another payout can pay them. Refresh the status first."
+				)}</p>`,
+			},
+			{ fieldname: "reason", fieldtype: "Small Text", label: __("Reason"), reqd: 1 },
+		],
+		primary_action_label: __("Close Payout"),
+		primary_action(values) {
+			dialog.hide();
+			open_payout.call(frm, "close_payout", { reason: values.reason });
+		},
+	});
+	dialog.show();
 };
 
 open_payout.show_result = function (frm, payment_entries) {

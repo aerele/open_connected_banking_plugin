@@ -36,13 +36,17 @@ The Payment Entry for a paid line is posted as the approver, and ERPNext checks 
 ### How a payout works
 
 1. **Draft:** the maker adds Purchase Invoices, Expense Claims, Journal Entries or a group of bills, with the payee's ERPNext Bank Account. Only the masked account number is stored on the payout.
-2. **Initiate with Open:** the app checks that no other live payout already covers the same amount of each document, then sends the batch to the bank in a background job. The status becomes **Awaiting OTP**.
+2. **Initiate with Open:** the app locks the documents, checks again that each one can be paid (submitted, not on hold, same company and currency), and checks that no other live payout already covers the same amount. A Journal Entry line is limited to what the entry still owes. The app reads each payee's Bank Account again, shows that account on the payout, and remembers it. The batch is sent to the bank in a background job; if a payee's account changed in the meantime, nothing is sent and the payout goes back to Draft. The status becomes **Awaiting OTP**.
 3. **Enter OTP & Submit:** an approver enters the OTP. It is held in the cache for 10 minutes and never stored in the database. When the bank answers, the **Transfer Result** dialog shows each line's result and UTR.
-4. Paid lines get a submitted Payment Entry, with the bank's UTR as the reference number. Payouts still in progress are polled every 5 minutes.
+4. Paid lines get a submitted Payment Entry, with the bank's UTR as the reference number. Payouts still in progress are polled every 5 minutes. A payout whose status has not changed for 3 days goes to **Needs Review**, so an approver sees it; it is still polled for 3 more days, and **Refresh Status** always works.
 
-If the bank's answer is unclear (timeout, unknown status, a line missing from the response), the payout goes to **Needs Review**. It is never re-sent with a new batch ID, because the first request may have gone through. Check it with **Refresh Status**.
+If the bank turns down the OTP on every line (`invalid_otp`, `token_expired`), the payout goes back to **Awaiting OTP**: enter the OTP again or cancel the payout.
 
-Statuses: Draft, Initiating, Awaiting OTP, Submitting, Submitted, Completed, Partially Completed, Failed, Needs Review, Cancelled.
+If a paid line's Payment Entry is cancelled, the line keeps holding its document, so no other payout can pay it again. Amend the cancelled Payment Entry with the same party and amount (an amendment that differs is not linked), or use **Create Payment Entries** on the payout.
+
+If the bank's answer is unclear (timeout, unknown status, a line missing from the response), the payout goes to **Needs Review**. It is never re-sent with a new batch ID, because the first request may have gone through. Check it with **Refresh Status**. If it cannot settle, an approver who did not initiate it can **Close Payout** with a reason, once the bank confirms which lines were not paid. Those lines release their documents; Paid lines keep theirs. A payout that the bank is still processing, or a line with a bank reference (UTR) that is not Paid, cannot be closed.
+
+Statuses: Draft, Initiating, Awaiting OTP, Submitting, Submitted, Completed, Partially Completed, Failed, Needs Review, Cancelled, Closed.
 
 ### Statements and matching
 

@@ -7,7 +7,7 @@ from frappe.utils import flt
 
 from open_connected_banking_plugin.open_banking.providers import BankingProviderError, TransferResult
 from open_connected_banking_plugin.open_banking.services import payouts
-from open_connected_banking_plugin.open_banking.utils import IN_PROGRESS, PAID
+from open_connected_banking_plugin.open_banking.utils import ACTION_NEEDED, IN_PROGRESS, PAID, REVIEW
 from open_connected_banking_plugin.tests import fixtures
 from open_connected_banking_plugin.tests.fake_provider import FakeProvider
 
@@ -354,6 +354,241 @@ class TestPayouts(IntegrationTestCase):
 		):
 			payout.initiate()
 
+	# ---- review 1.2: a Journal Entry line is limited to what the entry still owes
+
+	def make_journal_payout(self, entry: str, amount: float) -> "frappe.Document":
+		with self.set_user(fixtures.MAKER):
+			return frappe.get_doc(
+				{
+					"doctype": "Open Payout",
+					"open_bank_account": self.account,
+					"transaction_type": "IMPS",
+					"payout_lines": [
+						{
+							"source_doctype": "Journal Entry",
+							"source_name": entry,
+							"beneficiary_bank_account": self.supplier_bank_account,
+							"amount": amount,
+						}
+					],
+				}
+			).insert()
+
+	def test_journal_entry_line_cannot_exceed_what_the_entry_owes(self):
+		entry = fixtures.make_journal_entry(700)
+		self.assertEqual(payouts.source_info("Journal Entry", entry)["outstanding"], 700)
+		with self.set_user(fixtures.MAKER), self.assertRaisesRegex(frappe.ValidationError, "available"):
+			self.make_journal_payout(entry, 800).initiate()
+		self.assertEqual(self.submit(self.initiate(self.make_journal_payout(entry, 700))).status, "Completed")
+
+	def test_paid_journal_entry_cannot_be_paid_again(self):
+		entry = fixtures.make_journal_entry(600)
+		first = self.submit(self.initiate(self.make_journal_payout(entry, 600)))
+		self.assertTrue(first.payout_lines[0].payment_entry)
+		self.assertEqual(payouts.source_info("Journal Entry", entry)["outstanding"], 0)
+		with self.set_user(fixtures.MAKER), self.assertRaisesRegex(frappe.ValidationError, "available"):
+			self.make_journal_payout(entry, 100).initiate()
+
+	# ---- review 1.3: the bank gets the account the approver sees
+
+	def change_supplier_account(self, number: str) -> None:
+		original = frappe.db.get_value("Bank Account", self.supplier_bank_account, "bank_account_no")
+		frappe.db.set_value("Bank Account", self.supplier_bank_account, "bank_account_no", number)
+		self.addCleanup(
+			frappe.db.set_value, "Bank Account", self.supplier_bank_account, "bank_account_no", original
+		)
+
+	def test_initiate_shows_the_account_as_it_is_now(self):
+		payout = self.make_payout(fixtures.make_invoice(500))
+		self.change_supplier_account("555500001111")
+		payout = self.initiate(payout)
+		self.assertEqual(payout.payout_lines[0].account_number_masked, "********1111")
+		self.assertEqual(FakeProvider.calls[0][0], "initiate_transfer")
+
+	def test_account_changed_after_initiate_is_not_sent(self):
+		payout = self.make_payout(fixtures.make_invoice(500))
+		with self.set_user(fixtures.MAKER):
+			payout.initiate()
+		self.change_supplier_account("555500002222")
+		with self.set_user(fixtures.MAKER):
+			payouts.run_initiate(payout.name)
+		payout.reload()
+		self.assertEqual(payout.status, "Draft")
+		self.assertIn("changed after the payout was initiated", payout.error_message)
+		self.assertFalse(payout.merchant_transfer_batch_id)
+		self.assertEqual(FakeProvider.calls, [])
+		self.assertNotIn("555500002222", frappe.as_json(payout.as_dict()))
+
+	# ---- review 1.4: an OTP the bank turns down does not strand the payout
+
+	def test_rejected_otp_goes_back_to_awaiting_otp(self):
+		payout = self.initiate(self.make_payout(fixtures.make_invoice(500)))
+		FakeProvider.submit_status = ("invalid_otp", ACTION_NEEDED)
+		payout = self.submit(payout, otp="000008")
+		self.assertEqual(payout.status, "Awaiting OTP")
+		self.assertFalse(payout.submitted_by)
+		self.assertIn("did not accept the OTP (invalid_otp)", payout.error_message)
+
+		FakeProvider.submit_status = ("success", PAID)
+		self.assertEqual(self.submit(payout).status, "Completed")
+
+	def stuck_payout(self, invoice: str) -> "frappe.Document":
+		"""Submitted, then Open stopped returning the line: Needs Review with nothing in progress."""
+		FakeProvider.submit_error = BankingProviderError("No response")
+		payout = self.submit(self.initiate(self.make_payout(invoice)))
+		FakeProvider.reset()
+		with self.set_user(fixtures.APPROVER):
+			payout.refresh_status()
+		payout.reload()
+		self.assertEqual(payout.status, "Needs Review")
+		return payout
+
+	def test_approver_closes_a_stuck_payout_and_frees_the_invoice(self):
+		invoice = fixtures.make_invoice(500)
+		payout = self.stuck_payout(invoice)
+		with self.set_user(fixtures.MAKER), self.assertRaises(frappe.PermissionError):
+			payout.close_payout("bank confirmed not paid")
+		with self.set_user(fixtures.APPROVER), self.assertRaisesRegex(frappe.ValidationError, "reason"):
+			payout.close_payout(" ")
+		with self.set_user(fixtures.APPROVER):
+			payout.close_payout("Bank confirmed by email that the batch was not paid")
+		payout.reload()
+		self.assertEqual(payout.status, "Closed")
+		self.assertEqual(payout.closed_by, fixtures.APPROVER)
+		self.assertEqual(payout.payout_lines[0].status_class, "Cancelled")
+		self.assertEqual(self.initiate(self.make_payout(invoice)).status, "Awaiting OTP")
+
+	def test_payout_still_processing_at_the_bank_cannot_be_closed(self):
+		FakeProvider.submit_error = BankingProviderError("No response")
+		payout = self.submit(self.initiate(self.make_payout(fixtures.make_invoice(500))))
+		self.assertEqual(payout.status, "Needs Review")
+		self.assertEqual(payout.payout_lines[0].status_class, IN_PROGRESS)
+		with self.set_user(fixtures.APPROVER), self.assertRaisesRegex(frappe.ValidationError, "processing"):
+			payout.close_payout("not paid")
+
+	def test_payout_with_a_bank_reference_cannot_be_closed(self):
+		FakeProvider.submit_status = ("unknown_status", REVIEW)
+		FakeProvider.submit_utr = "UTR0009"
+		payout = self.submit(self.initiate(self.make_payout(fixtures.make_invoice(500))))
+		self.assertEqual(payout.status, "Needs Review")
+		with self.set_user(fixtures.APPROVER), self.assertRaisesRegex(frappe.ValidationError, "UTR"):
+			payout.close_payout("bank says not paid")
+		self.assertEqual(frappe.db.get_value("Open Payout", payout.name, "status"), "Needs Review")
+
+	def test_payout_with_no_bank_change_for_days_goes_to_needs_review(self):
+		FakeProvider.submit_status = ("pending_from_bank", IN_PROGRESS)
+		payout = self.submit(self.initiate(self.make_payout(fixtures.make_invoice(500))))
+		self.assertEqual(payout.status, "Submitted")
+		ref = payout.payout_lines[0].merchant_txn_ref_id
+		FakeProvider.transfers = [TransferResult(ref, "pending_from_bank", IN_PROGRESS)]
+		old = frappe.utils.add_days(frappe.utils.now_datetime(), -(payouts.POLL_FOR_DAYS + 1))
+		frappe.db.set_value("Open Payout", payout.name, "modified", old, update_modified=False)
+		payouts.poll_in_flight()
+		payout.reload()
+		self.assertEqual(payout.status, "Needs Review")
+		self.assertIn(f"has not changed for {payouts.POLL_FOR_DAYS} days", payout.error_message)
+
+		# The bank pays on day 4: the scheduler still reads it and posts the Payment Entry.
+		FakeProvider.transfers = [TransferResult(ref, "success", PAID, utr="UTR0004")]
+		payouts.poll_in_flight()
+		payout.reload()
+		self.assertEqual(payout.status, "Completed")
+		self.assertTrue(payout.payout_lines[0].payment_entry)
+
+	def test_payout_that_cannot_return_to_draft_needs_review(self):
+		invoice = fixtures.make_invoice(500)
+		payout = self.make_payout(invoice)
+		with self.set_user(fixtures.MAKER):
+			payout.initiate()
+		self.change_supplier_account("555500003333")
+		frappe.db.set_value("Purchase Invoice", invoice, "on_hold", 1)
+		with self.set_user(fixtures.MAKER):
+			payouts.run_initiate(payout.name)
+		payout.reload()
+		self.assertEqual(payout.status, "Needs Review")
+		self.assertIn("changed after the payout was initiated", payout.error_message)
+		self.assertIn("on hold", payout.error_message)
+		self.assertEqual(FakeProvider.calls, [])
+		self.assertTrue(payouts.can_cancel(payout))
+
+	# ---- review 1.5: a cancelled Payment Entry does not free a paid invoice
+
+	def test_cancelled_payment_entry_keeps_the_invoice_held(self):
+		invoice = fixtures.make_invoice(500)
+		payout = self.submit(self.initiate(self.make_payout(invoice)))
+		line = payout.payout_lines[0]
+		entry = line.payment_entry
+		frappe.get_doc("Payment Entry", entry).cancel()
+		line.reload()
+		self.assertFalse(line.payment_entry)
+		self.assertEqual(line.cancelled_payment_entry, entry)
+		self.assertIn("was cancelled", line.error_message)
+		self.assertEqual(outstanding(invoice), flt(line.amount))
+
+		with self.set_user(fixtures.MAKER), self.assertRaisesRegex(frappe.ValidationError, "available"):
+			self.make_payout(invoice).initiate()
+
+		with self.set_user(fixtures.APPROVER):
+			self.assertEqual(payout.create_payment_entries()["created"], 1)
+		self.assertEqual(outstanding(invoice), 0)
+		line.reload()
+		self.assertFalse(line.cancelled_payment_entry)
+
+	def test_amended_payment_entry_replaces_the_cancelled_one(self):
+		payout = self.submit(self.initiate(self.make_payout(fixtures.make_invoice(500))))
+		line = payout.payout_lines[0]
+		original = frappe.get_doc("Payment Entry", line.payment_entry)
+		original.cancel()
+		amended = frappe.copy_doc(original)
+		amended.amended_from, amended.docstatus = original.name, 0
+		amended.insert()
+		amended.submit()
+		line.reload()
+		self.assertEqual(line.payment_entry, amended.name)
+		self.assertFalse(line.cancelled_payment_entry)
+		self.assertFalse(line.error_message)
+
+	def test_amended_payment_entry_with_another_amount_is_not_linked(self):
+		invoice = fixtures.make_invoice(500)
+		payout = self.submit(self.initiate(self.make_payout(invoice)))
+		line = payout.payout_lines[0]
+		original = frappe.get_doc("Payment Entry", line.payment_entry)
+		original.cancel()
+		amended = frappe.copy_doc(original)
+		amended.amended_from, amended.docstatus = original.name, 0
+		amended.paid_amount = amended.received_amount = 100
+		amended.references[0].allocated_amount = 100
+		amended.insert()
+		amended.submit()
+		line.reload()
+		self.assertFalse(line.payment_entry)
+		self.assertEqual(line.cancelled_payment_entry, original.name)
+		self.assertIn("does not pay", line.error_message)
+		with self.set_user(fixtures.MAKER), self.assertRaisesRegex(frappe.ValidationError, "available"):
+			self.make_payout(invoice, amount=400).initiate()
+
+	# ---- review 1.6: a direct invoice line gets the same checks as a bill
+
+	def test_invoice_on_hold_cannot_be_paid(self):
+		invoice = fixtures.make_invoice(500)
+		frappe.db.set_value("Purchase Invoice", invoice, "on_hold", 1)
+		with self.assertRaisesRegex(frappe.ValidationError, "on hold"):
+			self.make_payout(invoice)
+
+	def test_invoice_put_on_hold_after_the_draft_is_not_initiated(self):
+		invoice = fixtures.make_invoice(500)
+		payout = self.make_payout(invoice)
+		frappe.db.set_value("Purchase Invoice", invoice, "on_hold", 1)
+		with self.set_user(fixtures.MAKER), self.assertRaisesRegex(frappe.ValidationError, "on hold"):
+			payout.initiate()
+		self.assertEqual(FakeProvider.calls, [])
+
+	def test_invoice_in_another_currency_cannot_be_paid(self):
+		invoice = fixtures.make_invoice(500)
+		frappe.db.set_value("Purchase Invoice", invoice, "currency", "USD")
+		with self.assertRaisesRegex(frappe.ValidationError, "is in USD"):
+			self.make_payout(invoice)
+
 
 @skipUnless("hrms" in frappe.get_installed_apps(), "Expense Claims need the HRMS app")
 class TestExpenseClaimPayouts(IntegrationTestCase):
@@ -465,3 +700,121 @@ class TestExpenseClaimPayouts(IntegrationTestCase):
 			frappe.get_doc("Open Payout", payout.name).submit_otp("123456")
 		self.assertEqual(frappe.db.get_value("Open Payout", payout.name, "status"), "Awaiting OTP")
 		self.assertFalse([call for call in FakeProvider.calls if call[0] == "submit_transfer"])
+
+
+class TestConcurrentInitiate(IntegrationTestCase):
+	"""Review 1.1: two requests initiate two payouts for one invoice at the same time. This test
+	commits, because the second connection only sees committed rows; it removes its data after."""
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		cls.providers = patch(
+			"open_connected_banking_plugin.open_banking.providers.get_provider_path",
+			return_value=fixtures.FAKE_PROVIDER_PATH,
+		)
+		cls.providers.start()
+		cls.addClassCleanup(cls.providers.stop)
+
+	def setUp(self):
+		super().setUp()
+		FakeProvider.reset()
+		enqueue = patch("frappe.enqueue")
+		enqueue.start()
+		self.addCleanup(enqueue.stop)
+		fixtures.ensure_users()
+		_supplier, self.bank_account = fixtures.ensure_supplier()
+		self.account = fixtures.ensure_connected_account()
+
+	def draft(self, invoice: str) -> str:
+		with self.set_user(fixtures.MAKER):
+			return (
+				frappe.get_doc(
+					{
+						"doctype": "Open Payout",
+						"open_bank_account": self.account,
+						"transaction_type": "IMPS",
+						"payout_lines": [
+							{
+								"source_doctype": "Purchase Invoice",
+								"source_name": invoice,
+								"beneficiary_bank_account": self.bank_account,
+								"amount": frappe.db.get_value(
+									"Purchase Invoice", invoice, "outstanding_amount"
+								),
+							}
+						],
+					}
+				)
+				.insert()
+				.name
+			)
+
+	def remove(self, invoice: str, names: list[str]) -> None:
+		frappe.db.rollback()
+		for name in names:
+			frappe.db.set_value("Open Payout", name, "status", "Cancelled")
+			frappe.delete_doc("Open Payout", name, force=True)
+			frappe.cache.delete_value(f"open_payout_call::initiate::{name}")
+		frappe.get_doc("Purchase Invoice", invoice).cancel()
+		frappe.db.commit()  # nosemgrep: Dont-commit, frappe-manual-commit -- the second connection only sees committed rows
+
+	def race(self, snapshot_isolation: str) -> None:
+		invoice = fixtures.make_invoice(1000)
+		first, second = self.draft(invoice), self.draft(invoice)
+		frappe.db.commit()  # nosemgrep: Dont-commit, frappe-manual-commit -- the second connection only sees committed rows
+		self.addCleanup(self.remove, invoice, [first, second])
+
+		with self.primary_connection():
+			original = frappe.db.sql("SELECT @@SESSION.innodb_snapshot_isolation")[0][0]
+			self.addCleanup(frappe.db.sql, f"SET SESSION innodb_snapshot_isolation = {int(original)}")
+			frappe.db.sql(f"SET SESSION innodb_snapshot_isolation = {snapshot_isolation}")
+			# The second request has started and read data: its snapshot is fixed from here on.
+			payout = frappe.get_doc("Open Payout", second)
+		with self.secondary_connection(), self.set_user(fixtures.MAKER):
+			frappe.get_doc("Open Payout", first).initiate()
+			frappe.db.commit()  # nosemgrep: Dont-commit, frappe-manual-commit -- the second connection only sees committed rows
+		with self.primary_connection(), self.set_user(fixtures.MAKER):
+			self.assertEqual(frappe.db.get_value("Open Payout", first, "status"), "Draft")  # stale snapshot
+			# Without snapshot isolation the locking read sees the first payout; with it (the
+			# MariaDB 11.6+ default) the read is refused. Either way the second payout is stopped.
+			message = "available" if snapshot_isolation == "OFF" else "saved at the same moment"
+			with self.assertRaisesRegex(frappe.ValidationError, message):
+				payout.initiate()
+			self.assertEqual(frappe.db.get_value("Open Payout", second, "status"), "Draft")
+
+	def test_second_request_sees_the_payout_the_first_one_committed(self):
+		self.race("OFF")
+
+	def test_second_request_is_refused_under_snapshot_isolation(self):
+		self.race("ON")
+
+	def test_initiate_does_not_wait_for_an_unrelated_payout(self):
+		"""The locking read must lock only the payouts that hold these documents. Without the indexes
+		on source_name and reference_name it locks every row it scans, so a job that holds one payout
+		blocks Initiate for all others."""
+		busy_invoice, invoice = fixtures.make_invoice(1000), fixtures.make_invoice(1000)
+		busy, payout = self.draft(busy_invoice), self.draft(invoice)
+		frappe.db.commit()  # nosemgrep: Dont-commit, frappe-manual-commit -- the second connection only sees committed rows
+		self.addCleanup(self.remove, busy_invoice, [busy])
+		self.addCleanup(self.remove, invoice, [payout])
+		with self.set_user(fixtures.MAKER):
+			frappe.get_doc("Open Payout", busy).initiate()
+		frappe.db.commit()  # nosemgrep: Dont-commit, frappe-manual-commit -- the second connection only sees committed rows
+
+		with self.secondary_connection():
+			# A background job holds the busy payout while it waits for the bank.
+			job = frappe.get_doc("Open Payout", busy, for_update=True)
+			job.request_sent_at = frappe.utils.now_datetime()
+			payouts.save_internal(job)
+		self.addCleanup(self.release_secondary)
+		with self.primary_connection(), self.set_user(fixtures.MAKER):
+			original = frappe.db.sql("SELECT @@SESSION.innodb_lock_wait_timeout")[0][0]
+			self.addCleanup(frappe.db.sql, f"SET SESSION innodb_lock_wait_timeout = {int(original)}")
+			frappe.db.sql("SET SESSION innodb_lock_wait_timeout = 2")
+			frappe.get_doc("Open Payout", payout).initiate()
+			self.assertEqual(frappe.db.get_value("Open Payout", payout, "status"), "Initiating")
+
+	def release_secondary(self) -> None:
+		with self.secondary_connection():
+			frappe.db.rollback()

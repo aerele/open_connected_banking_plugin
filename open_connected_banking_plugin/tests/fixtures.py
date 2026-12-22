@@ -12,6 +12,7 @@ OTHER_SUPPLIER = "_Test CB Other Supplier"
 ITEM = "_Test CB Service"
 EXPENSE_ACCOUNT = "_Test Account Cost for Goods Sold - _TC"
 COST_CENTER = "_Test Cost Center - _TC"
+PAYABLE_ACCOUNT = "Creditors - _TC"
 FAKE_PROVIDER_PATH = "open_connected_banking_plugin.tests.fake_provider.FakeProvider"
 
 MAKER = "cb-maker@example.com"
@@ -139,6 +140,33 @@ def make_invoice(amount: float, supplier: str = SUPPLIER, credit_to: str | None 
 	invoice.insert()
 	invoice.submit()
 	return invoice.name
+
+
+def make_journal_entry(amount: float, supplier: str = SUPPLIER) -> str:
+	"""A submitted Journal Entry that books `amount` as owed to the supplier."""
+	entry = frappe.get_doc(
+		{
+			"doctype": "Journal Entry",
+			"company": COMPANY,
+			"posting_date": frappe.utils.today(),
+			"accounts": [
+				{
+					"account": EXPENSE_ACCOUNT,
+					"cost_center": COST_CENTER,
+					"debit_in_account_currency": amount,
+				},
+				{
+					"account": PAYABLE_ACCOUNT,
+					"party_type": "Supplier",
+					"party": supplier,
+					"credit_in_account_currency": amount,
+				},
+			],
+		}
+	)
+	entry.insert()
+	entry.submit()
+	return entry.name
 
 
 def ensure_connected_account(open_bank_account_id: str = "acc-1", partner_bank_id: int = 1) -> str:

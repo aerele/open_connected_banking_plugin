@@ -14,12 +14,16 @@ Money-movement rules:
   lines with a bank reference, unless an approver explicitly accepts a missing one.
 """
 
+import hashlib
+import hmac
 import re
 
 import frappe
+from erpnext.accounts.doctype.payment_entry.payment_entry import get_outstanding_on_journal_entry
 from erpnext.accounts.party import get_party_account
 from frappe import _
-from frappe.utils import add_to_date, flt, fmt_money, now_datetime, today
+from frappe.utils import add_to_date, cint, flt, fmt_money, now_datetime, strip_html, today
+from frappe.utils.password import get_encryption_key
 
 from open_connected_banking_plugin.open_banking.providers import (
 	BankingProviderError,
@@ -28,9 +32,11 @@ from open_connected_banking_plugin.open_banking.providers import (
 	get_provider,
 )
 from open_connected_banking_plugin.open_banking.utils import (
+	ACTION_NEEDED,
 	AMOUNT_TOLERANCE,
 	CANCELLED,
 	FAILED,
+	IN_PROGRESS,
 	PAID,
 	REVIEW,
 	derive_status,
@@ -42,13 +48,16 @@ DOCTYPE = "Open Payout"
 MAKER = "Open Payout Maker"
 APPROVER = "Open Payout Approver"
 VIEWER = "Open Payout Viewer"
-TERMINAL = ("Draft", "Cancelled", "Completed", "Failed", "Partially Completed")
+TERMINAL = ("Draft", "Cancelled", "Completed", "Failed", "Partially Completed", "Closed")
 IN_FLIGHT = ("Initiating", "Submitting")
-SETTLED_STATES = ("Submitted", "Completed", "Partially Completed", "Needs Review")
+SETTLED_STATES = ("Submitted", "Completed", "Partially Completed", "Needs Review", "Closed")
 SOURCE_DOCTYPES = ("Purchase Invoice", "Expense Claim", "Journal Entry")
 PARTY_TYPES = ("Supplier", "Employee")
 CALL_TOKEN_TTL_SECONDS = 600
 STALE_CALL_MINUTES = 15
+# A payout whose status has not changed for this long goes to Needs Review, so an approver sees it.
+# The scheduler keeps checking it for this long again; Refresh Status always works.
+POLL_FOR_DAYS = 3
 REMARKS_RE = re.compile(r"[^A-Za-z0-9 /-]")
 
 
@@ -140,10 +149,17 @@ def source_info(doctype: str, name: str) -> dict:
 		"party_type": party_type,
 		"party": party,
 		"party_name": _party_name(party_type, party),
-		"outstanding": None,
+		"outstanding": journal_entry_unpaid(name, party_type, party),
 		"currency": None,
 		"company": doc.company,
 	}
+
+
+def journal_entry_unpaid(name: str, party_type: str, party: str) -> float:
+	"""What the Journal Entry still owes the party: ERPNext's Payment Ledger nets its credit against
+	every payment and adjustment booked against it. On a payable account a credit is positive."""
+	outstanding = get_outstanding_on_journal_entry(name, party_type, party)[0]
+	return max(flt(outstanding), 0.0)
 
 
 def _must_be_submitted(doctype: str, name: str, doc) -> None:
@@ -187,6 +203,13 @@ def party_bank_account(party_type: str, party: str) -> dict:
 def validate_draft(doc) -> None:
 	"""Checks on every save of a Draft payout."""
 	accounts = _set_beneficiary_details(doc)
+	invoices = _purchase_invoices(
+		{
+			line.source_name
+			for line in doc.payout_lines
+			if line.source_doctype == "Purchase Invoice" and line.source_name and not line.is_bill_payment
+		}
+	)
 	seen, total = set(), 0.0
 	bill_groups = set()
 	for line in doc.payout_lines:
@@ -204,6 +227,8 @@ def validate_draft(doc) -> None:
 				frappe.throw(_("Row {0}: {1} {2} appears twice.").format(line.idx, *key))
 			seen.add(key)
 			info = source_info(line.source_doctype, line.source_name)
+			if line.source_doctype == "Purchase Invoice":
+				check_invoice(doc, line, invoices.get(line.source_name))
 			if doc.company and info["company"] != doc.company:
 				frappe.throw(
 					_("Row {0}: {1} {2} belongs to company {3}, not {4}.").format(
@@ -277,26 +302,7 @@ def _validate_bill_line(doc, line) -> None:
 				_("Row {0}: bill {1} is also on another line.").format(line.idx, bill.reference_name)
 			)
 		invoice = invoices.get(bill.reference_name)
-		if not invoice:
-			frappe.throw(
-				_("Row {0}: Purchase Invoice {1} was not found.").format(line.idx, bill.reference_name)
-			)
-		if invoice.docstatus != 1:
-			frappe.throw(
-				_("Row {0}: Purchase Invoice {1} must be submitted.").format(line.idx, bill.reference_name)
-			)
-		if doc.company and invoice.company != doc.company:
-			frappe.throw(
-				_("Row {0}: Purchase Invoice {1} belongs to another company.").format(
-					line.idx, bill.reference_name
-				)
-			)
-		if doc.currency and invoice.currency != doc.currency:
-			frappe.throw(
-				_("Row {0}: Purchase Invoice {1} is in {2}; this payout pays in {3}.").format(
-					line.idx, bill.reference_name, invoice.currency, doc.currency
-				)
-			)
+		check_invoice(doc, line, invoice, bill.reference_name)
 		bill.reference_doctype = "Purchase Invoice"
 		bill.bill_no, bill.due_date = invoice.bill_no, invoice.due_date
 		bill.outstanding = flt(invoice.outstanding_amount)
@@ -326,22 +332,44 @@ def _validate_bill_line(doc, line) -> None:
 		line.remarks = REMARKS_RE.sub("", "Bills " + " ".join(labels))[:40]
 
 
+def check_invoice(doc, line, invoice, name: str | None = None) -> None:
+	"""Checks for every Purchase Invoice on a payout, on a direct line or as a bill. ERPNext rejects a
+	Payment Entry for an invoice on hold, so once the bank paid it the books could not record it."""
+	name = name or line.source_name
+	if not invoice:
+		frappe.throw(_("Row {0}: Purchase Invoice {1} was not found.").format(line.idx, name))
+	if invoice.docstatus != 1:
+		frappe.throw(_("Row {0}: Purchase Invoice {1} must be submitted.").format(line.idx, name))
+	if doc.company and invoice.company != doc.company:
+		frappe.throw(_("Row {0}: Purchase Invoice {1} belongs to another company.").format(line.idx, name))
+	if doc.currency and invoice.currency != doc.currency:
+		frappe.throw(
+			_("Row {0}: Purchase Invoice {1} is in {2}; this payout pays in {3}.").format(
+				line.idx, name, invoice.currency, doc.currency
+			)
+		)
+	if cint(invoice.on_hold):
+		frappe.throw(_("Row {0}: Purchase Invoice {1} is on hold.").format(line.idx, name))
+
+
+INVOICE_FIELDS = (
+	"name",
+	"docstatus",
+	"supplier",
+	"outstanding_amount",
+	"bill_no",
+	"due_date",
+	"currency",
+	"company",
+	"on_hold",
+)
+
+
 def _purchase_invoices(names) -> dict:
 	if not names:
 		return {}
 	rows = frappe.get_all(
-		"Purchase Invoice",
-		filters={"name": ["in", list(names)]},
-		fields=[
-			"name",
-			"docstatus",
-			"supplier",
-			"outstanding_amount",
-			"bill_no",
-			"due_date",
-			"currency",
-			"company",
-		],
+		"Purchase Invoice", filters={"name": ["in", list(names)]}, fields=list(INVOICE_FIELDS)
 	)
 	return {row.name: row for row in rows}
 
@@ -349,13 +377,13 @@ def _purchase_invoices(names) -> dict:
 # ----------------------------------------------------------------- reservations
 
 
-def _live_lines(source_names: list[str], exclude_payout: str | None) -> list:
+def _live_lines(source_names: list[str], exclude_payout: str | None, lock: bool = False) -> list:
 	"""Lines of other payouts that still hold these source documents."""
 	if not source_names:
 		return []
 	payout = frappe.qb.DocType(DOCTYPE)
 	line = frappe.qb.DocType("Open Payout Line")
-	rows = (
+	query = (
 		frappe.qb.from_(line)
 		.join(payout)
 		.on(payout.name == line.parent)
@@ -373,19 +401,18 @@ def _live_lines(source_names: list[str], exclude_payout: str | None) -> list:
 			& (line.parent != (exclude_payout or ""))
 			& payout.status.notin(["Draft", "Cancelled"])
 		)
-		.run(as_dict=True)
 	)
-	return [row for row in rows if _holds_source(row)]
+	return [row for row in _run_reservation_query(query, lock) if _holds_source(row)]
 
 
-def _live_bills(bill_names: list[str], exclude_payout: str | None) -> list:
+def _live_bills(bill_names: list[str], exclude_payout: str | None, lock: bool = False) -> list:
 	"""Bill allocations in other payouts that still hold these invoices."""
 	if not bill_names:
 		return []
 	payout = frappe.qb.DocType(DOCTYPE)
 	line = frappe.qb.DocType("Open Payout Line")
 	bill = frappe.qb.DocType("Open Payout Bill")
-	rows = (
+	query = (
 		frappe.qb.from_(bill)
 		.join(payout)
 		.on(payout.name == bill.parent)
@@ -400,9 +427,15 @@ def _live_bills(bill_names: list[str], exclude_payout: str | None) -> list:
 			& (bill.parent != (exclude_payout or ""))
 			& payout.status.notin(["Draft", "Cancelled"])
 		)
-		.run(as_dict=True)
 	)
-	return [row for row in rows if _holds_source(row)]
+	return [row for row in _run_reservation_query(query, lock) if _holds_source(row)]
+
+
+def _run_reservation_query(query, lock: bool) -> list:
+	"""With `lock`, a locking read. A plain SELECT returns the snapshot taken at the start of the
+	transaction, so a payout that another request initiated and committed while this one waited for
+	the source locks would be invisible, and both could pay the same document."""
+	return (query.for_update() if lock else query).run(as_dict=True)
 
 
 def _holds_source(row) -> bool:
@@ -412,19 +445,29 @@ def _holds_source(row) -> bool:
 	return not (status_class == PAID and row.payment_entry)
 
 
-def reserved_amounts(invoice_names: list[str], exclude_payout: str | None = None) -> dict[str, float]:
+def reserved_amounts(
+	invoice_names: list[str], exclude_payout: str | None = None, lock: bool = False
+) -> dict[str, float]:
 	"""Amount of each Purchase Invoice already committed to other live payouts."""
 	reserved = dict.fromkeys(invoice_names, 0.0)
-	for row in _live_bills(invoice_names, exclude_payout):
+	for row in _live_bills(invoice_names, exclude_payout, lock):
 		reserved[row.reference_name] += flt(row.allocated_amount)
-	for row in _live_lines(invoice_names, exclude_payout):
+	for row in _live_lines(invoice_names, exclude_payout, lock):
 		if row.source_doctype == "Purchase Invoice":
 			reserved[row.source_name] += flt(row.amount)
 	return reserved
 
 
-def _lock_sources(doc) -> None:
-	"""Row locks on every source document, taken in name order to avoid deadlocks."""
+LOCKED_FIELDS = {
+	"Purchase Invoice": INVOICE_FIELDS,
+	"Expense Claim": ("name", "docstatus", "approval_status", "grand_total", "total_amount_reimbursed"),
+	"Journal Entry": ("name", "docstatus"),
+}
+
+
+def _lock_sources(doc) -> dict[tuple[str, str], dict]:
+	"""Row locks on every source document, taken in name order to avoid deadlocks. Returns the rows as
+	the locking read saw them: the latest committed values, not the transaction's snapshot."""
 	by_doctype: dict[str, set] = {}
 	for line in doc.payout_lines:
 		if line.is_bill_payment:
@@ -432,12 +475,20 @@ def _lock_sources(doc) -> None:
 		by_doctype.setdefault(line.source_doctype, set()).add(line.source_name)
 	for bill in doc.get("bills") or []:
 		by_doctype.setdefault("Purchase Invoice", set()).add(bill.reference_name)
+	locked = {}
 	for doctype in sorted(by_doctype):
 		table = frappe.qb.DocType(doctype)
 		names = sorted(by_doctype[doctype])
-		frappe.qb.from_(table).select(table.name).where(table.name.isin(names)).orderby(
-			table.name
-		).for_update().run()
+		rows = (
+			frappe.qb.from_(table)
+			.select(*(table[field] for field in LOCKED_FIELDS[doctype]))
+			.where(table.name.isin(names))
+			.orderby(table.name)
+			.for_update()
+			.run(as_dict=True)
+		)
+		locked.update({(doctype, row.name): row for row in rows})
+	return locked
 
 
 def check_source_access(doc, action: str) -> None:
@@ -457,18 +508,25 @@ def check_source_access(doc, action: str) -> None:
 			)
 
 
-def _check_available(doc) -> None:
+def _check_available(doc, locked: dict) -> None:
+	"""Initiate-time checks on the locked source rows. The Draft was checked when it was saved, but
+	an invoice can be put on hold or paid elsewhere after that."""
 	invoices = {line.source_name for line in doc.payout_lines if line.source_doctype == "Purchase Invoice"}
 	invoices |= {bill.reference_name for bill in doc.get("bills") or []}
 	invoices.discard(None)
-	reserved = reserved_amounts(sorted(invoices), doc.name)
-	outstanding = {name: flt(row.outstanding_amount) for name, row in _purchase_invoices(invoices).items()}
+	reserved = reserved_amounts(sorted(invoices), doc.name, lock=True)
+	outstanding = {
+		name: flt(row.outstanding_amount)
+		for (doctype, name), row in locked.items()
+		if doctype == "Purchase Invoice"
+	}
 
 	others = {
 		(row.source_doctype, row.source_name): row.parent
 		for row in _live_lines(
 			[line.source_name for line in doc.payout_lines if line.source_name and not line.is_bill_payment],
 			doc.name,
+			lock=True,
 		)
 		if row.source_doctype != "Purchase Invoice"
 	}
@@ -478,6 +536,9 @@ def _check_available(doc) -> None:
 			for bill in doc.get("bills") or []:
 				if bill.bill_group != line.bill_group:
 					continue
+				check_invoice(
+					doc, line, locked.get(("Purchase Invoice", bill.reference_name)), bill.reference_name
+				)
 				available = outstanding.get(bill.reference_name, 0.0) - reserved.get(bill.reference_name, 0.0)
 				if flt(bill.allocated_amount) > available + AMOUNT_TOLERANCE:
 					frappe.throw(
@@ -492,7 +553,9 @@ def _check_available(doc) -> None:
 						)
 					)
 			continue
+		source = locked.get((line.source_doctype, line.source_name))
 		if line.source_doctype == "Purchase Invoice":
+			check_invoice(doc, line, source)
 			available = outstanding.get(line.source_name, 0.0) - reserved.get(line.source_name, 0.0)
 		else:
 			other = others.get((line.source_doctype, line.source_name))
@@ -502,7 +565,7 @@ def _check_available(doc) -> None:
 						row_label, line.source_doctype, line.source_name, other
 					)
 				)
-			available = source_info(line.source_doctype, line.source_name)["outstanding"]
+			available = _source_unpaid(line, source)
 		if available is not None and flt(line.amount) > available + AMOUNT_TOLERANCE:
 			frappe.throw(
 				_("{0}: the amount {1} is more than the {2} available for {3} {4}.").format(
@@ -515,11 +578,50 @@ def _check_available(doc) -> None:
 			)
 
 
+def _source_unpaid(line, source) -> float:
+	"""Unpaid amount of an Expense Claim or Journal Entry line, from its locked row."""
+	_must_be_submitted(line.source_doctype, line.source_name, source)
+	if line.source_doctype == "Expense Claim":
+		if source.approval_status != "Approved":
+			frappe.throw(_("Expense Claim {0} is not approved.").format(line.source_name))
+		return flt(source.grand_total) - flt(source.total_amount_reimbursed)
+	return journal_entry_unpaid(line.source_name, line.party_type, line.party)
+
+
 # --------------------------------------------------------------------- initiate
 
 
 def _connected_account(doc):
 	return frappe.get_doc("Open Bank Account", doc.open_bank_account)
+
+
+def beneficiary_fingerprint(account_number: str, ifsc: str, beneficiary_id: str) -> str:
+	"""Keyed hash of where a line's money goes. A plain hash of an account number is easy to reverse,
+	so it is keyed with the site's encryption key."""
+	message = "|".join((account_number, ifsc, beneficiary_id)).encode()
+	return hmac.new(get_encryption_key().encode(), message, hashlib.sha256).hexdigest()
+
+
+def _fingerprint(transfer: TransferLine) -> str:
+	return beneficiary_fingerprint(transfer.account_number, transfer.ifsc, transfer.open_beneficiary_id)
+
+
+def pin_beneficiaries(doc, transfers: list[TransferLine]) -> None:
+	"""At Initiate, show the approver the account as it is now and remember it, so the send can
+	check that the bank gets the same account."""
+	accounts = _set_beneficiary_details(doc)
+	for line, transfer in zip(doc.payout_lines, transfers, strict=True):
+		_validate_beneficiary_account(line, accounts.get(line.beneficiary_bank_account))
+		line.beneficiary_fingerprint = _fingerprint(transfer)
+
+
+def changed_beneficiaries(doc, transfers: list[TransferLine]) -> list[int]:
+	"""Rows whose beneficiary account changed after Initiate."""
+	return [
+		line.idx
+		for line, transfer in zip(doc.payout_lines, transfers, strict=True)
+		if not hmac.compare_digest(line.beneficiary_fingerprint or "", _fingerprint(transfer))
+	]
 
 
 def build_transfer_lines(doc) -> list[TransferLine]:
@@ -543,7 +645,7 @@ def build_transfer_lines(doc) -> list[TransferLine]:
 	return lines
 
 
-def _validate_for_initiate(doc, account, provider) -> None:
+def _validate_for_initiate(doc, account, provider) -> list[TransferLine]:
 	if not doc.payout_lines:
 		frappe.throw(_("Add at least one payout line."))
 	environment = provider.get_environment()
@@ -565,7 +667,9 @@ def _validate_for_initiate(doc, account, provider) -> None:
 	for line in doc.payout_lines:
 		if not line.beneficiary_bank_account and not line.open_beneficiary_id:
 			frappe.throw(_("Row {0}: choose the beneficiary's Bank Account.").format(line.idx))
-	provider.validate_payout(doc, account, build_transfer_lines(doc))
+	transfers = build_transfer_lines(doc)
+	provider.validate_payout(doc, account, transfers)
+	return transfers
 
 
 def initiate(doc) -> dict:
@@ -575,10 +679,21 @@ def initiate(doc) -> dict:
 		frappe.throw(_("Only a Draft payout can be initiated."))
 	account = _connected_account(doc)
 	provider = get_provider()
-	_validate_for_initiate(doc, account, provider)
+	transfers = _validate_for_initiate(doc, account, provider)
 	check_source_access(doc, _("initiate"))
-	_lock_sources(doc)
-	_check_available(doc)
+	try:
+		_check_available(doc, _lock_sources(doc))
+	except frappe.QueryDeadlockError:
+		# Another request changed a payout or source document for these documents after this one
+		# started. MariaDB 11.6+ (innodb_snapshot_isolation) reports that from the locking read
+		# instead of returning the newer row. Nothing was sent; a retry sees the committed state.
+		frappe.throw(
+			_(
+				"Another payout for the same documents was saved at the same moment. Reload this payout and initiate it again."
+			),
+			title=_("Try Again"),
+		)
+	pin_beneficiaries(doc, transfers)
 
 	prefix_allowed = sandbox_enabled() and provider.get_environment() == "Sandbox"
 	doc.merchant_transfer_batch_id = f"{doc.name}-{frappe.generate_hash(length=8)}"
@@ -611,11 +726,18 @@ def run_initiate(name: str) -> None:
 		return
 	account = _connected_account(doc)
 	provider = get_provider()
+	transfers = build_transfer_lines(doc)
+	if changed := changed_beneficiaries(doc, transfers):
+		_return_to_draft(
+			doc,
+			_(
+				"The beneficiary account of row(s) {0} changed after the payout was initiated. Nothing was sent to the bank. Check the rows and initiate again."
+			).format(", ".join(str(idx) for idx in changed)),
+		)
+		return
 	doc.request_sent_at = now_datetime()
 	try:
-		results = provider.initiate_transfer(
-			account, doc, doc.merchant_transfer_batch_id, build_transfer_lines(doc)
-		)
+		results = provider.initiate_transfer(account, doc, doc.merchant_transfer_batch_id, transfers)
 	except Exception as exc:
 		_after_failed_call(doc, provider, exc, back_to="Draft")
 		return
@@ -690,9 +812,12 @@ def run_submit(name: str) -> None:
 		_after_failed_call(doc, provider, exc, back_to="Awaiting OTP")
 		return
 	apply_results(doc, results)
-	doc.status = derive_status([line.status_class for line in doc.payout_lines], "submitted")
+	set_status(doc, "submitted")
 	doc.last_checked_at = now_datetime()
 	save_internal(doc)
+	if doc.status == "Awaiting OTP":
+		_notify(doc, doc.error_message, failed=True)
+		return
 	created = process_paid_lines(doc)
 	_notify(doc, None, payment_entries=created)
 
@@ -721,7 +846,7 @@ def refresh_status(doc) -> dict:
 		phase = "submitted" if doc.status == "Submitted" else "unknown"
 	before = _result_snapshot(doc)
 	apply_results(doc, results)
-	doc.status = derive_status([line.status_class for line in doc.payout_lines], phase)
+	set_status(doc, phase)
 	if _result_snapshot(doc) == before:
 		# Nothing changed: skip the save, so polling adds no Version rows.
 		doc.db_set("last_checked_at", now_datetime(), update_modified=False)
@@ -729,6 +854,22 @@ def refresh_status(doc) -> dict:
 	doc.last_checked_at = now_datetime()
 	save_internal(doc)
 	return {"status": doc.status, "created": process_paid_lines(doc)}
+
+
+def set_status(doc, phase: str) -> None:
+	"""Payout status from its lines. If the bank turned down the OTP on every line (invalid_otp,
+	token_expired), nothing was approved: the payout goes back to Awaiting OTP, so the approver can
+	enter it again or cancel the payout."""
+	live = [line for line in doc.payout_lines if line.status_class != CANCELLED]
+	if phase != "initiated" and live and all(line.status_class == ACTION_NEEDED for line in live):
+		doc.status = "Awaiting OTP"
+		doc.submitted_by, doc.submitted_at = None, None
+		statuses = ", ".join(sorted({line.status or "" for line in live} - {""}))
+		doc.error_message = _(
+			"The bank did not accept the OTP ({0}). Enter the OTP again, or cancel the payout."
+		).format(statuses)
+		return
+	doc.status = derive_status([line.status_class for line in doc.payout_lines], phase)
 
 
 def _result_snapshot(doc) -> tuple:
@@ -748,31 +889,68 @@ def _result_snapshot(doc) -> tuple:
 	)
 
 
-def stale_payouts() -> list[str]:
+def stale_payouts(changed_since=None) -> list[str]:
 	"""In-flight payouts whose provider call should have finished long ago."""
 	cutoff = add_to_date(now_datetime(), minutes=-STALE_CALL_MINUTES)
+	modified = ["between", [changed_since, cutoff]] if changed_since else ["<", cutoff]
 	return frappe.get_all(
 		DOCTYPE,
-		filters={"status": ["in", list(IN_FLIGHT)], "modified": ["<", cutoff]},
+		filters={"status": ["in", list(IN_FLIGHT)], "modified": modified},
 		pluck="name",
 	)
 
 
 def poll_in_flight() -> None:
+	"""Check open payouts with the bank. A payout whose status has not changed for POLL_FOR_DAYS goes
+	to Needs Review first: polling it every five minutes for ever would not settle it, and stopping
+	without a sign would leave a later bank result unread."""
+	since = add_to_date(now_datetime(), days=-POLL_FOR_DAYS)
+	_flag_quiet_payouts(since)
 	names = frappe.get_all(
 		DOCTYPE,
 		filters={
 			"status": ["in", ["Submitted", "Needs Review"]],
 			"merchant_transfer_batch_id": ["is", "set"],
+			"modified": [">=", since],
 		},
 		pluck="name",
 	)
-	for name in [*names, *stale_payouts()]:
+	for name in [*names, *stale_payouts(since)]:
 		try:
 			frappe.db.savepoint("payout_poll")
 			refresh_status(frappe.get_doc(DOCTYPE, name))
 		except Exception:
 			frappe.db.rollback(save_point="payout_poll")
+			frappe.log_error(title=_("Payout status poll failed: {0}").format(name))
+
+
+def _flag_quiet_payouts(since) -> None:
+	"""Submitted or in-flight payouts with no change since `since` go to Needs Review. The save sets
+	`modified`, so the poll below checks them again, now and for another POLL_FOR_DAYS."""
+	names = frappe.get_all(
+		DOCTYPE,
+		filters={
+			"status": ["in", ["Submitted", *IN_FLIGHT]],
+			"merchant_transfer_batch_id": ["is", "set"],
+			"modified": ["<", since],
+		},
+		pluck="name",
+	)
+	message = _(
+		"The bank status has not changed for {0} days. Refresh the status. If it does not settle, confirm the result with the bank and close the payout."
+	).format(POLL_FOR_DAYS)
+	for name in names:
+		try:
+			frappe.db.savepoint("payout_quiet")
+			doc = frappe.get_doc(DOCTYPE, name, for_update=True)
+			if doc.status not in ("Submitted", *IN_FLIGHT):
+				continue
+			doc.status = "Needs Review"
+			doc.error_message = message
+			save_internal(doc)
+			_notify(doc, message, failed=True)
+		except Exception:
+			frappe.db.rollback(save_point="payout_quiet")
 			frappe.log_error(title=_("Payout status poll failed: {0}").format(name))
 
 
@@ -823,17 +1001,44 @@ def _after_failed_call(doc, provider, exc: Exception, back_to: str) -> None:
 	if definitive:
 		doc.status = back_to
 		if back_to == "Draft":
-			doc.merchant_transfer_batch_id = None
-			doc.request_sent_at = None
-			for line in doc.payout_lines:
-				line.merchant_txn_ref_id = None
-				_clear_line_result(line)
+			_reset_to_draft(doc)
 		else:
 			doc.submitted_by, doc.submitted_at = None, None
 	else:
 		doc.status = "Needs Review"
 	save_internal(doc)
 	_notify(doc, doc.error_message, failed=True)
+
+
+def _reset_to_draft(doc) -> None:
+	doc.status = "Draft"
+	doc.merchant_transfer_batch_id = None
+	doc.request_sent_at = None
+	for line in doc.payout_lines:
+		line.merchant_txn_ref_id = None
+		line.beneficiary_fingerprint = None
+		_clear_line_result(line)
+
+
+def _return_to_draft(doc, message: str) -> None:
+	"""Nothing was sent to the bank. The save to Draft runs the Draft checks; if one of them fails
+	too (say the invoice was also put on hold), the payout goes to Needs Review with both reasons,
+	so it is not left in Initiating. It still holds its documents until it is cancelled or closed."""
+	_reset_to_draft(doc)
+	doc.error_message = message
+	try:
+		frappe.db.savepoint("payout_to_draft")
+		save_internal(doc)
+	except frappe.ValidationError as exc:
+		frappe.db.rollback(save_point="payout_to_draft")
+		frappe.clear_last_message()
+		message = f"{message}\n{strip_html(str(exc))}"
+		doc.reload()  # the failed save already moved `modified` on the document
+		_reset_to_draft(doc)
+		doc.status = "Needs Review"
+		doc.error_message = message
+		save_internal(doc)
+	_notify(doc, message, failed=True)
 
 
 # ---------------------------------------------------------------- payment entries
@@ -860,6 +1065,7 @@ def process_paid_lines(doc, allow_missing_reference: bool = False) -> int:
 			line.payment_entry = _make_payment_entry(
 				doc, account, line, reference or line.open_txn_id or line.merchant_txn_ref_id
 			)
+			line.cancelled_payment_entry = None
 			line.error_message = None
 			created += 1
 		except Exception as exc:
@@ -988,6 +1194,103 @@ def can_cancel(doc) -> bool:
 	if doc.status in ("Draft", "Awaiting OTP"):
 		return True
 	return doc.status == "Needs Review" and not doc.submitted_at
+
+
+def close(doc, reason: str) -> dict:
+	"""An approver closes a payout that cannot settle by itself, after confirming with the bank which
+	lines were not paid. Those lines release their source documents; Paid lines keep them."""
+	assert_role(APPROVER)
+	doc.check_permission("write")
+	reason = (reason or "").strip()
+	if not reason:
+		frappe.throw(_("Give the reason for closing the payout."))
+	if doc.status != "Needs Review":
+		frappe.throw(_("Only a payout in Needs Review can be closed."))
+	if frappe.session.user == doc.initiated_by:
+		frappe.throw(_("The person who initiated a payout cannot close it."), frappe.PermissionError)
+	processing = [line.idx for line in doc.payout_lines if line.status_class == IN_PROGRESS]
+	if processing:
+		frappe.throw(
+			_("The bank is still processing row(s) {0}. Refresh the status, or wait for the result.").format(
+				", ".join(str(idx) for idx in processing)
+			)
+		)
+	# A bank reference (UTR) means the bank may have paid the line. Closing would release its
+	# document, and Closed is final, so a later success would not be read.
+	with_reference = [
+		line.idx
+		for line in doc.payout_lines
+		if line.status_class not in (PAID, FAILED, CANCELLED) and line.bank_txn_ref_id
+	]
+	if with_reference:
+		frappe.throw(
+			_(
+				"Row(s) {0} have a bank reference (UTR), so the bank may have paid them. Refresh the status, or confirm the result with the bank."
+			).format(", ".join(str(idx) for idx in with_reference))
+		)
+	for line in doc.payout_lines:
+		if line.status_class not in (PAID, FAILED, CANCELLED):
+			line.status_class = CANCELLED
+			line.error_message = _("Closed as not paid: {0}").format(reason)[:500]
+	doc.status = "Closed"
+	doc.closed_by, doc.closed_at, doc.close_reason = frappe.session.user, now_datetime(), reason
+	save_internal(doc)
+	created = process_paid_lines(doc)
+	return {"status": doc.status, "created": created, "message": _("The payout is closed.")}
+
+
+# ---------------------------------------------------------- Payment Entry events
+
+
+def on_payment_entry_cancel(entry, method=None) -> None:
+	"""The bank paid the line, so cancelling its Payment Entry must not free the source document for
+	another payout. The line keeps holding it until a Payment Entry is posted for it again."""
+	line = frappe.qb.DocType("Open Payout Line")
+	# get_all, not get_list: whoever cancels the Payment Entry may not be able to read the payout,
+	# but the line must always lose the cancelled entry, or the invoice would look paid.
+	rows = frappe.get_all(
+		"Open Payout Line", filters={"parenttype": DOCTYPE, "payment_entry": entry.name}, pluck="parent"
+	)
+	if not rows:
+		return
+	message = _(
+		"Payment Entry {0} was cancelled, but the bank paid this line. Create the Payment Entry again or amend the cancelled one."
+	).format(entry.name)
+	frappe.qb.update(line).set(line.payment_entry, None).set(line.cancelled_payment_entry, entry.name).set(
+		line.error_message, message
+	).where((line.parenttype == DOCTYPE) & (line.payment_entry == entry.name)).run()
+	for parent in sorted(set(rows)):
+		frappe.get_doc(DOCTYPE, parent).add_comment("Info", message)
+
+
+def on_payment_entry_submit(entry, method=None) -> None:
+	"""An amendment of a cancelled payout Payment Entry takes its place on the line, but only when it
+	pays the same party the same amount. Otherwise the line keeps the cancelled entry and a message."""
+	if not entry.amended_from:
+		return
+	# get_all for the same reason as in on_payment_entry_cancel.
+	lines = frappe.get_all(
+		"Open Payout Line",
+		filters={
+			"parenttype": DOCTYPE,
+			"cancelled_payment_entry": entry.amended_from,
+			"payment_entry": ["is", "not set"],
+		},
+		fields=["name", "parent", "party_type", "party", "amount"],
+	)
+	table = frappe.qb.DocType("Open Payout Line")
+	for line in lines:
+		same_party = (entry.party_type, entry.party) == (line.party_type, line.party)
+		if same_party and abs(flt(entry.paid_amount) - flt(line.amount)) <= AMOUNT_TOLERANCE:
+			frappe.qb.update(table).set(table.payment_entry, entry.name).set(
+				table.cancelled_payment_entry, None
+			).set(table.error_message, None).where(table.name == line.name).run()
+			continue
+		message = _(
+			"Payment Entry {0} amends {1}, but it does not pay {2} {3}. It is not linked to this line. Create a Payment Entry for the line, or amend {1} again with the line's party and amount."
+		).format(entry.name, entry.amended_from, line.party, fmt_money(line.amount))
+		frappe.qb.update(table).set(table.error_message, message).where(table.name == line.name).run()
+		frappe.get_doc(DOCTYPE, line.parent).add_comment("Info", message)
 
 
 # -------------------------------------------------------------------- helpers

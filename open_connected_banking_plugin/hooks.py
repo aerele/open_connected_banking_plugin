@@ -12,6 +12,13 @@ use_json_request_body = True
 export_python_type_annotations = True
 require_type_annotated_api_methods = True
 
+doc_events = {
+	"Payment Entry": {
+		"on_submit": "open_connected_banking_plugin.open_banking.services.payouts.on_payment_entry_submit",
+		"on_cancel": "open_connected_banking_plugin.open_banking.services.payouts.on_payment_entry_cancel",
+	}
+}
+
 scheduler_events = {
 	"hourly": ["open_connected_banking_plugin.open_banking.jobs.refresh_balances"],
 	"daily": [
