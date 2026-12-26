@@ -23,6 +23,9 @@ SERVER_FIELDS = (
 	"submitted_at",
 	"last_checked_at",
 	"error_message",
+	"closed_by",
+	"closed_at",
+	"close_reason",
 )
 LINE_SERVER_FIELDS = (
 	"status",
@@ -32,6 +35,8 @@ LINE_SERVER_FIELDS = (
 	"merchant_txn_ref_id",
 	"open_txn_id",
 	"payment_entry",
+	"cancelled_payment_entry",
+	"beneficiary_fingerprint",
 	"error_message",
 )
 ACCOUNT_FIELDS = ("partner_bank_id", "company", "currency", "account_number_masked")
@@ -123,6 +128,10 @@ class OpenPayout(Document):
 	@frappe.whitelist()
 	def cancel_payout(self) -> dict:
 		return payouts.cancel(self.stored())
+
+	@frappe.whitelist()
+	def close_payout(self, reason: str) -> dict:
+		return payouts.close(self.stored(), reason)
 
 	@frappe.whitelist()
 	def get_otp_requirements(self) -> dict:
