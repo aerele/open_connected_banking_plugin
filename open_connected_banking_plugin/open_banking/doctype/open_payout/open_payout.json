@@ -11,6 +11,7 @@
   "open_bank_account",
   "account_number_masked",
   "partner_bank_id",
+  "erp_bank_account",
   "company",
   "currency",
   "transaction_type",
@@ -60,6 +61,15 @@
    "fieldname": "partner_bank_id",
    "fieldtype": "Int",
    "label": "Partner Bank Id",
+   "read_only": 1
+  },
+  {
+   "description": "Set at Initiate. The Payment Entry is posted through this account.",
+   "fieldname": "erp_bank_account",
+   "fieldtype": "Link",
+   "label": "ERPNext Bank Account",
+   "no_copy": 1,
+   "options": "Bank Account",
    "read_only": 1
   },
   {
@@ -246,7 +256,7 @@
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-12-22 18:00:00.000000",
+ "modified": "2026-12-23 10:00:00.000000",
  "modified_by": "Administrator",
  "module": "Open Banking",
  "name": "Open Payout",

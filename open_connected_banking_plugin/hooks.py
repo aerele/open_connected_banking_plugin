@@ -20,7 +20,10 @@ doc_events = {
 }
 
 scheduler_events = {
-	"hourly": ["open_connected_banking_plugin.open_banking.jobs.refresh_balances"],
+	"hourly": [
+		"open_connected_banking_plugin.open_banking.jobs.refresh_balances",
+		"open_connected_banking_plugin.open_banking.jobs.recheck_settled_payouts",
+	],
 	"daily": [
 		"open_connected_banking_plugin.open_banking.jobs.sync_accounts",
 		"open_connected_banking_plugin.open_banking.jobs.purge_old_api_logs",

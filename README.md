@@ -42,6 +42,8 @@ The Payment Entry for a paid line is posted as the approver, and ERPNext checks 
 
 If the bank turns down the OTP on every line (`invalid_otp`, `token_expired`), the payout goes back to **Awaiting OTP**: enter the OTP again or cancel the payout.
 
+If the bank returns a payment after reporting it paid, the payout goes to **Needs Review** and the line says which Payment Entry still records it. Cancel that Payment Entry once the money is back; the document can then be paid again.
+
 If a paid line's Payment Entry is cancelled, the line keeps holding its document, so no other payout can pay it again. Amend the cancelled Payment Entry with the same party and amount (an amendment that differs is not linked), or use **Create Payment Entries** on the payout.
 
 If the bank's answer is unclear (timeout, unknown status, a line missing from the response), the payout goes to **Needs Review**. It is never re-sent with a new batch ID, because the first request may have gone through. Check it with **Refresh Status**. If it cannot settle, an approver who did not initiate it can **Close Payout** with a reason, once the bank confirms which lines were not paid. Those lines release their documents; Paid lines keep theirs. A payout that the bank is still processing, or a line with a bank reference (UTR) that is not Paid, cannot be closed.
@@ -50,7 +52,7 @@ Statuses: Draft, Initiating, Awaiting OTP, Submitting, Submitted, Completed, Par
 
 ### Statements and matching
 
-**Fetch Statement** imports bank lines as submitted Bank Transactions. Ranges longer than 29 days are split and fetched in the background. Lines already imported are skipped, so overlapping ranges are safe. Some banks (HDFC on Open) answer asynchronously; those requests stay Pending and are checked every 10 minutes for up to 24 hours.
+**Fetch Statement** imports bank lines as submitted Bank Transactions. It runs in the background and shows the result when it is done. Ranges longer than 29 days are split into parts. Lines already imported are skipped, so overlapping ranges are safe. Some banks (HDFC on Open) answer asynchronously; those requests stay Pending and are checked every 10 minutes for up to 24 hours.
 
 On a completed Open Statement Request, **Match by UTR** reconciles lines with Payment Entries that carry the same reference number and amount. Anything else can be matched in the Bank Reconciliation Tool.
 
@@ -58,12 +60,12 @@ On a completed Open Statement Request, **Match by UTR** reconciles lines with Pa
 
 | Every | Job |
 |---|---|
-| 5 minutes | Poll in-flight payouts |
+| 5 minutes | Poll in-flight payouts, one background job per payout |
 | 10 minutes | Poll pending statement requests |
-| Hour | Refresh balances |
+| Hour | Refresh balances; check payouts settled in the last 7 days for payments the bank returned |
 | Day | Sync accounts, delete old API logs |
 
-Scheduled sync runs only when **Enable Scheduled Sync** is checked in Open Settings. API logs older than **API Log Retention (days)** in Open Settings are deleted daily (0 keeps them).
+Scheduled sync runs only when **Enable Scheduled Sync** is checked in Open Settings. API logs older than **API Log Retention (days)** in Open Settings are deleted daily (0 keeps them). Logs of the calls that move money (initiate and submit) are written straight to the database and are never deleted.
 
 ### Sandbox
 

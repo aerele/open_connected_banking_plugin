@@ -27,6 +27,7 @@ class FakeProvider(BankingProvider):
 	submit_status = ("success", PAID)
 	submit_utr: str | None = "UTR0001"
 	transfers: ClassVar[list] = []
+	transfers_error: Exception | None = None
 	calls: ClassVar[list] = []
 
 	@classmethod
@@ -42,6 +43,7 @@ class FakeProvider(BankingProvider):
 		cls.submit_status = ("success", PAID)
 		cls.submit_utr = "UTR0001"
 		cls.transfers = []
+		cls.transfers_error = None
 		cls.calls = []
 		cls._refs = []
 
@@ -97,6 +99,8 @@ class FakeProvider(BankingProvider):
 
 	def get_transfers(self, batch_id):
 		self.calls.append(("get_transfers", batch_id))
+		if self.transfers_error:
+			raise self.transfers_error
 		return list(self.transfers)
 
 

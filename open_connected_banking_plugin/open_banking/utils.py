@@ -86,7 +86,8 @@ def derive_status(classes: list[str | None], phase: str) -> str:
 	if all(c == FAILED for c in live):
 		return "Failed"
 	if phase == "initiated":
-		return "Awaiting OTP"
+		# A line the bank did not confirm may not be in the batch the OTP would approve.
+		return "Needs Review" if REVIEW in live else "Awaiting OTP"
 	if REVIEW in live or ACTION_NEEDED in live:
 		return "Needs Review"
 	if all(c in (PAID, FAILED) for c in live):
