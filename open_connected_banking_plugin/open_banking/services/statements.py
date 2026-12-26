@@ -1,7 +1,7 @@
 """Statement fetch and import into ERPNext Bank Transaction.
 
-- Providers cap the days per call, so longer ranges are split into windows. A range of more than one
-  window runs in a background job.
+- Providers cap the days per call, so longer ranges are split into windows. A fetch always runs in a
+  background job.
 - Some banks answer asynchronously (Open: HDFC). The request stays Pending and is polled.
 - A line is skipped when a non-cancelled Bank Transaction with the same (bank_account, transaction_id)
   exists, so overlapping ranges are safe. Imports for one account are serialised with a row lock on
@@ -28,6 +28,10 @@ PENDING_TIMEOUT_HOURS = 24
 MAX_ERRORS_SHOWN = 5
 
 
+class StatementImportConflict(frappe.ValidationError):
+	pass
+
+
 def windows(start: date, end: date, size_days: int):
 	current = start
 	while current <= end:
@@ -52,23 +56,30 @@ def fetch_statement(open_bank_account: str, from_date, to_date) -> dict:
 			title=_("Bank Account Not Linked"),
 		)
 	parts = [(str(a), str(b)) for a, b in windows(start, end, provider.max_statement_window_days)]
-	if len(parts) > 1:
-		frappe.enqueue(
-			run_windows,
-			queue="long",
-			timeout=3600,
-			open_bank_account=open_bank_account,
-			parts=parts,
-			enqueue_after_commit=True,
-		)
-		return {"queued": True, "windows": len(parts)}
-	return {"queued": False, "results": run_windows(open_bank_account, parts)}
+	# Always in the background: even one window can return thousands of lines, each a submitted
+	# Bank Transaction, which a web request would not finish.
+	frappe.enqueue(
+		run_windows,
+		queue="long",
+		timeout=3600,
+		open_bank_account=open_bank_account,
+		parts=parts,
+		enqueue_after_commit=True,
+	)
+	return {"queued": True, "windows": len(parts)}
 
 
 def run_windows(open_bank_account: str, parts: list[tuple[str, str]]) -> list[dict]:
 	account = frappe.get_doc("Open Bank Account", open_bank_account)
 	provider = get_provider()
-	return [_summary(_fetch_window(provider, account, getdate(a), getdate(b))) for a, b in parts]
+	results = [_summary(_fetch_window(provider, account, getdate(a), getdate(b))) for a, b in parts]
+	frappe.publish_realtime(
+		"open_statement_fetched",
+		{"open_bank_account": open_bank_account, "results": results},
+		user=frappe.session.user,
+		after_commit=True,
+	)
+	return results
 
 
 def _fetch_window(provider, account, start: date, end: date):
@@ -82,7 +93,9 @@ def _fetch_window(provider, account, start: date, end: date):
 			"requested_at": now_datetime(),
 			"requested_by": frappe.session.user,
 		}
-	).insert()
+	)
+	request.flags.from_service = True
+	request.insert()
 	try:
 		response = provider.request_statement(account.open_bank_account_id, start, end)
 	except BankingProviderError as exc:
@@ -101,6 +114,7 @@ def _fetch_window(provider, account, start: date, end: date):
 def poll_request(name: str) -> str:
 	"""Check one asynchronous request. Safe to call repeatedly."""
 	request = frappe.get_doc(REQUEST_DOCTYPE, name, for_update=True)
+	request.flags.from_service = True
 	if request.status != "Pending" or request.mode != "Async" or not request.request_id:
 		return request.status
 	account = frappe.get_doc("Open Bank Account", request.open_bank_account)
@@ -166,12 +180,18 @@ def _finish(request, account, response: StatementResponse) -> None:
 
 
 def _existing_transactions(bank_account: str, keys: list[str]) -> dict:
+	"""A locking read, taken after the account lock. A plain SELECT would return the transaction's
+	snapshot and miss lines another import committed while this one waited for the lock, and
+	ERPNext does not keep transaction_id unique."""
 	if not keys:
 		return {}
-	rows = frappe.get_all(
-		"Bank Transaction",
-		filters={"bank_account": bank_account, "transaction_id": ["in", keys], "docstatus": ["<", 2]},
-		fields=["name", "status", "transaction_id"],
+	table = frappe.qb.DocType("Bank Transaction")
+	rows = (
+		frappe.qb.from_(table)
+		.select(table.name, table.status, table.transaction_id)
+		.where((table.bank_account == bank_account) & table.transaction_id.isin(keys) & (table.docstatus < 2))
+		.for_update()
+		.run(as_dict=True)
 	)
 	return {row.transaction_id: row for row in rows}
 
@@ -199,7 +219,20 @@ def import_lines(account, lines: list[StatementLine]) -> dict:
 	currency = account.currency or frappe.get_cached_value(
 		"Company", bank_account.company, "default_currency"
 	)
-	existing = _existing_transactions(bank_account.name, [line.transaction_id for line in lines])
+	try:
+		existing = _existing_transactions(bank_account.name, [line.transaction_id for line in lines])
+	except frappe.QueryDeadlockError:
+		# Another import for this account saved some of these lines after this one started. MariaDB
+		# 11.6+ (innodb_snapshot_isolation) refuses the locking read instead of returning the new
+		# rows. Nothing was imported here; a new run sees the committed lines and skips them. The
+		# scheduled poll retries a Pending request by itself.
+		frappe.throw(
+			_(
+				"Another import for this account saved the same lines at the same moment. Fetch the statement again: lines already imported are skipped."
+			),
+			StatementImportConflict,
+			title=_("Try Again"),
+		)
 
 	for line in lines:
 		found = existing.get(line.transaction_id)

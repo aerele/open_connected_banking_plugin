@@ -129,18 +129,16 @@ def refresh_payouts(names: list[str]) -> dict:
 	payouts.assert_role(payouts.MAKER, payouts.APPROVER)
 	if len(names) > MAX_BATCH:
 		frappe.throw(_("Refresh at most {0} payouts at a time.").format(MAX_BATCH))
-	refreshed, errors = 0, []
+	queued, errors = 0, []
 	for name in names:
-		try:
-			frappe.db.savepoint("refresh_payout")
-			doc = frappe.get_doc("Open Payout", name)
-			doc.check_permission("write")
-			payouts.refresh_status(doc)
-			refreshed += 1
-		except Exception as exc:
-			frappe.db.rollback(save_point="refresh_payout")
-			errors.append(f"{name}: {exc!s}"[:200])
-	return {"refreshed": refreshed, "errors": errors}
+		if not frappe.has_permission("Open Payout", "write", name):
+			errors.append(_("{0}: no permission").format(name))
+			continue
+		# Each payout is checked in its own background job: a bank call can take a minute, which a
+		# web request for many payouts would not survive.
+		payouts.enqueue_refresh(name)
+		queued += 1
+	return {"queued": queued, "errors": errors}
 
 
 @frappe.whitelist()

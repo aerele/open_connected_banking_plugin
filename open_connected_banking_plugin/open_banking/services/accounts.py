@@ -38,10 +38,13 @@ def sync_accounts() -> dict:
 		if name in existing:
 			doc = frappe.get_doc(DOCTYPE, name)
 			doc.update(values)
+			doc.flags.from_sync = True
 			doc.save()
 			result["updated"] += 1
 		else:
-			frappe.get_doc({"doctype": DOCTYPE, "open_bank_account_id": name, **values}).insert()
+			doc = frappe.get_doc({"doctype": DOCTYPE, "open_bank_account_id": name, **values})
+			doc.flags.from_sync = True
+			doc.insert()
 			result["created"] += 1
 	missing = sorted(existing - seen)
 	if missing:

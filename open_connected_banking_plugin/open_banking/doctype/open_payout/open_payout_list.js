@@ -33,7 +33,9 @@ frappe.listview_settings["Open Payout"] = {
 					const result = r.message || {};
 					const errors = result.errors || [];
 					frappe.show_alert({
-						message: __("Refreshed {0} payout(s)", [result.refreshed || 0]),
+						message: __("Checking {0} payout(s) with Open in the background", [
+							result.queued || 0,
+						]),
 						indicator: errors.length ? "orange" : "green",
 					});
 					if (errors.length) {

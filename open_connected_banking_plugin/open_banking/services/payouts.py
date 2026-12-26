@@ -58,6 +58,10 @@ STALE_CALL_MINUTES = 15
 # A payout whose status has not changed for this long goes to Needs Review, so an approver sees it.
 # The scheduler keeps checking it for this long again; Refresh Status always works.
 POLL_FOR_DAYS = 3
+# A bank can return a payment after reporting it paid, so settled payouts are checked again for
+# this long after the OTP was submitted.
+RETURN_WATCH_DAYS = 7
+RECHECKED_STATES = ("Completed", "Partially Completed")
 REMARKS_RE = re.compile(r"[^A-Za-z0-9 /-]")
 
 
@@ -217,6 +221,9 @@ def validate_draft(doc) -> None:
 		line.open_beneficiary_id = (line.open_beneficiary_id or "").strip()
 		line.remarks = (line.remarks or "").strip()
 		if line.is_bill_payment:
+			if line.bill_group in bill_groups:
+				# Each line pays the full total of its group, so a shared group would pay it twice.
+				frappe.throw(_("Row {0}: another line already pays this group of bills.").format(line.idx))
 			_validate_bill_line(doc, line)
 			bill_groups.add(line.bill_group)
 		else:
@@ -702,6 +709,8 @@ def initiate(doc) -> dict:
 		line.merchant_txn_ref_id = f"{prefix}{doc.name}-{idx}-{frappe.generate_hash(length=6)}"
 		_clear_line_result(line)
 	doc.status = "Initiating"
+	# The Payment Entry posts through this account even if the Open Bank Account is relinked later.
+	doc.erp_bank_account = account.erp_bank_account
 	doc.initiated_by, doc.initiated_at = frappe.session.user, now_datetime()
 	doc.request_sent_at = None
 	doc.error_message = None
@@ -720,6 +729,7 @@ def initiate(doc) -> dict:
 
 def run_initiate(name: str) -> None:
 	if _claim_call_token(name, "initiate") is None:
+		_token_missing(name, "Initiating")
 		return
 	doc = frappe.get_doc(DOCTYPE, name, for_update=True)
 	if doc.status != "Initiating":
@@ -794,6 +804,7 @@ def submit_otp(
 def run_submit(name: str) -> None:
 	secrets = _claim_call_token(name, "submit")
 	if secrets is None:
+		_token_missing(name, "Submitting")
 		return
 	doc = frappe.get_doc(DOCTYPE, name, for_update=True)
 	if doc.status != "Submitting":
@@ -825,10 +836,19 @@ def run_submit(name: str) -> None:
 # ------------------------------------------------------------------- status poll
 
 
-def refresh_status(doc) -> dict:
-	if not doc.merchant_transfer_batch_id or doc.status in TERMINAL:
+def _can_refresh(doc, settled: bool) -> bool:
+	if not doc.merchant_transfer_batch_id:
+		return False
+	return doc.status not in TERMINAL or (settled and doc.status in RECHECKED_STATES)
+
+
+def refresh_status(doc, settled: bool = False) -> dict:
+	"""Read the batch from the bank. With `settled`, a Completed or Partially Completed payout is
+	read too, to catch a payment the bank returned after reporting it paid."""
+	if not _can_refresh(doc, settled):
 		return {"status": doc.status, "created": 0}
-	if doc.status in IN_FLIGHT and doc.name not in stale_payouts():
+	stale = doc.status in IN_FLIGHT
+	if stale and doc.name not in stale_payouts():
 		# The background call owns the payout until it finishes; reading the batch now would
 		# move it to Needs Review and make that call skip.
 		return {"status": doc.status, "created": 0, "message": _("The request to Open is still running.")}
@@ -836,17 +856,21 @@ def refresh_status(doc) -> dict:
 	try:
 		results = provider.get_transfers(doc.merchant_transfer_batch_id)
 	except BankingProviderError as exc:
-		return {"status": doc.status, "created": 0, "error": provider.friendly_error(exc)}
+		error = provider.friendly_error(exc)
+		if stale:
+			_mark_unconfirmed(doc.name, error)
+		return {"status": doc.status, "created": 0, "error": error}
 	doc = frappe.get_doc(DOCTYPE, doc.name, for_update=True)
-	if doc.status in TERMINAL:
+	if not _can_refresh(doc, settled):
 		return {"status": doc.status, "created": 0}
 	if doc.status == "Awaiting OTP" or not doc.submitted_at:
 		phase = "initiated"
 	else:
-		phase = "submitted" if doc.status == "Submitted" else "unknown"
+		phase = "submitted" if doc.status in ("Submitted", *RECHECKED_STATES) else "unknown"
 	before = _result_snapshot(doc)
 	apply_results(doc, results)
 	set_status(doc, phase)
+	_flag_returned_payments(doc)
 	if _result_snapshot(doc) == before:
 		# Nothing changed: skip the save, so polling adds no Version rows.
 		doc.db_set("last_checked_at", now_datetime(), update_modified=False)
@@ -854,6 +878,33 @@ def refresh_status(doc) -> dict:
 	doc.last_checked_at = now_datetime()
 	save_internal(doc)
 	return {"status": doc.status, "created": process_paid_lines(doc)}
+
+
+def _mark_unconfirmed(name: str, error: str) -> None:
+	"""A stuck Initiating or Submitting payout that Open cannot confirm goes to Needs Review, where it
+	can be checked again, cancelled if no OTP was sent, or closed by an approver."""
+	doc = frappe.get_doc(DOCTYPE, name, for_update=True)
+	if doc.status not in IN_FLIGHT:
+		return
+	doc.status = "Needs Review"
+	doc.error_message = _("Open could not confirm this payout: {0}").format(error)[:500]
+	save_internal(doc)
+
+
+def _flag_returned_payments(doc) -> None:
+	"""A line that failed after its Payment Entry was posted was returned by the bank. The books
+	still show it paid, so the payout needs review until someone cancels that Payment Entry."""
+	returned = [line for line in doc.payout_lines if line.payment_entry and line.status_class == FAILED]
+	if not returned:
+		return
+	for line in returned:
+		line.error_message = _(
+			"The bank returned this payment ({0}) after it was paid. Payment Entry {1} still records it: cancel it if the money came back."
+		).format(line.status, line.payment_entry)[:500]
+	doc.status = "Needs Review"
+	doc.error_message = _("The bank returned row(s) {0} after paying them.").format(
+		", ".join(str(line.idx) for line in returned)
+	)
 
 
 def set_status(doc, phase: str) -> None:
@@ -916,12 +967,45 @@ def poll_in_flight() -> None:
 		pluck="name",
 	)
 	for name in [*names, *stale_payouts(since)]:
-		try:
-			frappe.db.savepoint("payout_poll")
-			refresh_status(frappe.get_doc(DOCTYPE, name))
-		except Exception:
-			frappe.db.rollback(save_point="payout_poll")
-			frappe.log_error(title=_("Payout status poll failed: {0}").format(name))
+		enqueue_refresh(name)
+
+
+def recheck_settled() -> None:
+	"""Check recently settled payouts again, for payments the bank returned."""
+	since = add_to_date(now_datetime(), days=-RETURN_WATCH_DAYS)
+	names = frappe.get_all(
+		DOCTYPE,
+		filters={
+			"status": ["in", list(RECHECKED_STATES)],
+			"merchant_transfer_batch_id": ["is", "set"],
+			"submitted_at": [">=", since],
+		},
+		pluck="name",
+	)
+	for name in names:
+		enqueue_refresh(name, settled=True)
+
+
+def enqueue_refresh(name: str, settled: bool = False) -> None:
+	"""One job per payout: each one commits on its own and holds only its own payout's locks, so a
+	slow bank call or a timeout does not undo the Payment Entries of other payouts."""
+	frappe.enqueue(
+		refresh_job,
+		queue="short",
+		job_id=f"open_payout_refresh::{name}",
+		deduplicate=True,
+		name=name,
+		settled=settled,
+	)
+
+
+def refresh_job(name: str, settled: bool = False) -> None:
+	try:
+		frappe.db.savepoint("payout_refresh")
+		refresh_status(frappe.get_doc(DOCTYPE, name), settled=settled)
+	except Exception:
+		frappe.db.rollback(save_point="payout_refresh")
+		frappe.log_error(title=_("Payout status check failed: {0}").format(name))
 
 
 def _flag_quiet_payouts(since) -> None:
@@ -1013,6 +1097,7 @@ def _after_failed_call(doc, provider, exc: Exception, back_to: str) -> None:
 def _reset_to_draft(doc) -> None:
 	doc.status = "Draft"
 	doc.merchant_transfer_batch_id = None
+	doc.erp_bank_account = None
 	doc.request_sent_at = None
 	for line in doc.payout_lines:
 		line.merchant_txn_ref_id = None
@@ -1082,7 +1167,7 @@ def process_paid_lines(doc, allow_missing_reference: bool = False) -> int:
 
 
 def _make_payment_entry(doc, account, line, reference_no: str) -> str:
-	bank_account = frappe.get_cached_doc("Bank Account", account.erp_bank_account)
+	bank_account = frappe.get_cached_doc("Bank Account", doc.erp_bank_account or account.erp_bank_account)
 	if not bank_account.account:
 		frappe.throw(_("ERPNext Bank Account {0} has no GL account.").format(bank_account.name))
 	amount = flt(line.amount)
@@ -1244,23 +1329,35 @@ def close(doc, reason: str) -> dict:
 
 def on_payment_entry_cancel(entry, method=None) -> None:
 	"""The bank paid the line, so cancelling its Payment Entry must not free the source document for
-	another payout. The line keeps holding it until a Payment Entry is posted for it again."""
-	line = frappe.qb.DocType("Open Payout Line")
+	another payout. The line keeps holding it until a Payment Entry is posted for it again. A line
+	the bank returned is freed: the money came back."""
 	# get_all, not get_list: whoever cancels the Payment Entry may not be able to read the payout,
 	# but the line must always lose the cancelled entry, or the invoice would look paid.
 	rows = frappe.get_all(
-		"Open Payout Line", filters={"parenttype": DOCTYPE, "payment_entry": entry.name}, pluck="parent"
+		"Open Payout Line",
+		filters={"parenttype": DOCTYPE, "payment_entry": entry.name},
+		fields=["name", "parent", "status_class"],
 	)
 	if not rows:
 		return
-	message = _(
+	paid_message = _(
 		"Payment Entry {0} was cancelled, but the bank paid this line. Create the Payment Entry again or amend the cancelled one."
 	).format(entry.name)
-	frappe.qb.update(line).set(line.payment_entry, None).set(line.cancelled_payment_entry, entry.name).set(
-		line.error_message, message
-	).where((line.parenttype == DOCTYPE) & (line.payment_entry == entry.name)).run()
-	for parent in sorted(set(rows)):
-		frappe.get_doc(DOCTYPE, parent).add_comment("Info", message)
+	returned_message = _("Payment Entry {0} was cancelled after the bank returned the payment.").format(
+		entry.name
+	)
+	line = frappe.qb.DocType("Open Payout Line")
+	for row in rows:
+		paid = row.status_class == PAID
+		frappe.qb.update(line).set(line.payment_entry, None).set(
+			line.cancelled_payment_entry, entry.name if paid else None
+		).set(line.error_message, paid_message if paid else returned_message).where(
+			line.name == row.name
+		).run()
+	for parent in sorted({row.parent for row in rows}):
+		frappe.get_doc(DOCTYPE, parent).add_comment(
+			"Info", _("Payment Entry {0} was cancelled.").format(entry.name)
+		)
 
 
 def on_payment_entry_submit(entry, method=None) -> None:
@@ -1321,6 +1418,29 @@ def _claim_call_token(name: str, action: str) -> dict | None:
 		return None
 	frappe.cache.delete_value(key)
 	return payload
+
+
+def _token_missing(name: str, status: str) -> None:
+	"""The job's one-shot token is gone: it expired (CALL_TOKEN_TTL_SECONDS), Redis dropped it, or
+	another run of this job claimed it. The payout is locked first, so if that other run moved it on
+	there is nothing to do. Otherwise it goes to Needs Review now, instead of waiting in Initiating or
+	Submitting, where no user can act, until the scheduler gives up on it."""
+	doc = frappe.get_doc(DOCTYPE, name, for_update=True)
+	if doc.status != status:
+		return
+	message = (
+		_(
+			"The request to send this payout to Open expired before it ran. Refresh the status to see if Open has the batch; if not, cancel the payout and initiate it again."
+		)
+		if status == "Initiating"
+		else _(
+			"The request to send the OTP to Open expired before it ran. Refresh the status; if the OTP has expired at the bank, the payout returns to Awaiting OTP."
+		)
+	)
+	doc.status = "Needs Review"
+	doc.error_message = message
+	save_internal(doc)
+	_notify(doc, message, failed=True)
 
 
 def _notify(doc, message: str | None, failed: bool = False, payment_entries: int | None = None) -> None:

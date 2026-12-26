@@ -5,8 +5,11 @@
 - GET is retried on timeout, connection errors, 429 and 5xx.
 - POST is never retried: after a timeout the request may still have been
   processed, so the caller must check the status with a GET instead.
-- Every call is written to Open API Log through a deferred insert, so the
-  audit row survives a rollback of the caller's transaction.
+- Every call is written to Open API Log. The calls that move money (initiate and
+  submit, sent with a batch id) are inserted directly, in the transaction that
+  records the payout's new state, so their audit row cannot be lost while
+  waiting in Redis. Other calls use a
+  deferred insert, so their row survives a rollback of the caller's transaction.
 - Calls go out over IPv4 only. Open whitelists the server's IPv4 address, and on a
   dual-stack host requests would otherwise prefer IPv6 and be rejected.
 """
@@ -175,26 +178,27 @@ class OpenClient:
 				code = err.get("code")
 				message = err.get("message") or message
 		envelope_status = envelope.get("status") if isinstance(envelope, dict) else None
-		deferred_insert(
-			"Open API Log",
-			[
-				{
-					"request_time": str(now_datetime()),
-					"method": method,
-					"endpoint": path,
-					"http_status": response.status_code if response is not None else 0,
-					"envelope_status": envelope_status,
-					"error_code": code,
-					"error_message": (message or "")[:500],
-					"duration_ms": int((time.monotonic() - started) * 1000),
-					"attempt": attempt,
-					"batch_id": batch_id,
-					"user": frappe.session.user,
-					"correlation_id": str(uuid.uuid4()),
-					"request_body": json.dumps(redact(sent), default=str) if self.log_request else None,
-					"response_body": json.dumps(redact(envelope), default=str)
-					if self.log_response and envelope is not None
-					else None,
-				}
-			],
-		)
+		row = {
+			"request_time": str(now_datetime()),
+			"method": method,
+			"endpoint": path,
+			"http_status": response.status_code if response is not None else 0,
+			"envelope_status": envelope_status,
+			"error_code": code,
+			"error_message": (message or "")[:500],
+			"duration_ms": int((time.monotonic() - started) * 1000),
+			"attempt": attempt,
+			"batch_id": batch_id,
+			"user": frappe.session.user,
+			"correlation_id": str(uuid.uuid4()),
+			"request_body": json.dumps(redact(sent), default=str) if self.log_request else None,
+			"response_body": json.dumps(redact(envelope), default=str)
+			if self.log_response and envelope is not None
+			else None,
+		}
+		if batch_id:
+			# The log is an audit record written by the system for whoever moved the money; that
+			# user has no rights on Open API Log, which only System Manager can read.
+			frappe.get_doc({"doctype": "Open API Log", **row}).insert(ignore_permissions=True)
+		else:
+			deferred_insert("Open API Log", [row])

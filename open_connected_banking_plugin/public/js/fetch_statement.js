@@ -9,10 +9,14 @@ open_banking.fetch_statement = function (opts = {}) {
 
 	const describe = (result) => {
 		if (result.queued) {
-			return __(
-				"The range is long, so the statement is fetched in {0} parts in the background. Check Open Statement Requests in a minute.",
-				[result.windows]
-			);
+			return result.windows > 1
+				? __(
+						"The statement is fetched in {0} parts in the background. The result shows here when it is done.",
+						[result.windows]
+				  )
+				: __(
+						"The statement is fetched in the background. The result shows here when it is done."
+				  );
 		}
 		return (result.results || [])
 			.map((r) => {
@@ -87,6 +91,23 @@ open_banking.fetch_statement = function (opts = {}) {
 				freeze_message: __("Fetching the statement from the bank..."),
 				callback(r) {
 					const result = r.message || {};
+					if (result.queued) {
+						frappe.realtime.off("open_statement_fetched");
+						frappe.realtime.on("open_statement_fetched", (data) => {
+							if (!data || data.open_bank_account !== values.open_bank_account)
+								return;
+							frappe.realtime.off("open_statement_fetched");
+							const done = data.results || [];
+							frappe.msgprint({
+								title: __("Statement"),
+								message: describe({ results: done }),
+								indicator: done.every((x) => x.status === "Completed")
+									? "green"
+									: "orange",
+							});
+							if (opts.done) opts.done(data);
+						});
+					}
 					const ok =
 						result.queued ||
 						(result.results || []).every((x) => x.status === "Completed");
