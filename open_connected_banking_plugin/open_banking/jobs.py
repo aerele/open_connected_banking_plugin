@@ -44,10 +44,17 @@ def poll_payouts() -> None:
 	payouts.poll_in_flight()
 
 
+def recheck_settled_payouts() -> None:
+	payouts.recheck_settled()
+
+
 def purge_old_api_logs() -> None:
-	"""Delete Open API Log rows older than the retention set in Open Settings (0 keeps them)."""
+	"""Delete Open API Log rows older than the retention set in Open Settings (0 keeps them). Rows of
+	payout calls are kept: they are the record of money moved."""
 	days = cint(frappe.db.get_single_value("Open Settings", "log_retention_days"))
 	if days <= 0:
 		return
 	log = frappe.qb.DocType("Open API Log")
-	frappe.qb.from_(log).delete().where(log.creation < add_days(now_datetime(), -days)).run()
+	frappe.qb.from_(log).delete().where(
+		(log.creation < add_days(now_datetime(), -days)) & (log.batch_id.isnull() | (log.batch_id == ""))
+	).run()

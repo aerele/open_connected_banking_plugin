@@ -11,6 +11,10 @@ from datetime import date, datetime
 import frappe
 from frappe import _
 
+# Replies that show the provider refused the request, so it was certainly not processed. Any other
+# reply (408 timeout, 409 conflict, 429 rate limit, 5xx, ...) does not prove that.
+NOT_PROCESSED_STATUSES = frozenset({400, 401, 403, 404, 422})
+
 
 class BankingProviderError(frappe.ValidationError):
 	def __init__(self, message: str, code: str | None = None, http_status: int | None = None):
@@ -21,7 +25,7 @@ class BankingProviderError(frappe.ValidationError):
 	@property
 	def definitive(self) -> bool:
 		"""True when the provider rejected the request, so it was certainly not processed."""
-		return bool(self.http_status and 400 <= self.http_status < 500)
+		return self.http_status in NOT_PROCESSED_STATUSES
 
 
 class StatementNotReady(BankingProviderError):
