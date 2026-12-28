@@ -1,7 +1,8 @@
 """Statement fetch and import into ERPNext Bank Transaction.
 
-- Providers cap the days per call, so longer ranges are split into windows. A range of more than one
-  window runs in a background job.
+- Providers cap the days per call, so longer ranges are split into windows. A fetch always runs in a
+  background job. A window that fails is saved as a Failed request with the reason, and the user is
+  told the result of every window when the job ends.
 - Some banks answer asynchronously (Open: HDFC). The request stays Pending and is polled.
 - A line is skipped when a non-cancelled Bank Transaction with the same (bank_account, transaction_id)
   exists, so overlapping ranges are safe. Imports for one account are serialised with a row lock on
@@ -12,7 +13,7 @@ from datetime import date
 
 import frappe
 from frappe import _
-from frappe.utils import add_days, date_diff, flt, get_datetime, getdate, now_datetime
+from frappe.utils import add_days, date_diff, flt, get_datetime, getdate, now_datetime, strip_html
 
 from open_connected_banking_plugin.open_banking.providers import (
 	BankingProviderError,
@@ -26,6 +27,11 @@ from open_connected_banking_plugin.open_banking.providers import (
 REQUEST_DOCTYPE = "Open Statement Request"
 PENDING_TIMEOUT_HOURS = 24
 MAX_ERRORS_SHOWN = 5
+WINDOW_SAVEPOINT = "statement_window"
+
+
+class StatementImportConflict(frappe.ValidationError):
+	pass
 
 
 def windows(start: date, end: date, size_days: int):
@@ -52,23 +58,37 @@ def fetch_statement(open_bank_account: str, from_date, to_date) -> dict:
 			title=_("Bank Account Not Linked"),
 		)
 	parts = [(str(a), str(b)) for a, b in windows(start, end, provider.max_statement_window_days)]
-	if len(parts) > 1:
-		frappe.enqueue(
-			run_windows,
-			queue="long",
-			timeout=3600,
-			open_bank_account=open_bank_account,
-			parts=parts,
-			enqueue_after_commit=True,
-		)
-		return {"queued": True, "windows": len(parts)}
-	return {"queued": False, "results": run_windows(open_bank_account, parts)}
+	# Always in the background: even one window can return thousands of lines, each a submitted
+	# Bank Transaction, which a web request would not finish.
+	frappe.enqueue(
+		run_windows,
+		queue="long",
+		timeout=3600,
+		open_bank_account=open_bank_account,
+		parts=parts,
+		enqueue_after_commit=True,
+	)
+	return {"queued": True, "windows": len(parts)}
 
 
 def run_windows(open_bank_account: str, parts: list[tuple[str, str]]) -> list[dict]:
-	account = frappe.get_doc("Open Bank Account", open_bank_account)
-	provider = get_provider()
-	return [_summary(_fetch_window(provider, account, getdate(a), getdate(b))) for a, b in parts]
+	"""The background job of Fetch Statement. It always ends with a realtime message, so the dialog that
+	waits for the result is never left waiting."""
+	message = {"open_bank_account": open_bank_account, "results": []}
+	try:
+		account = frappe.get_doc("Open Bank Account", open_bank_account)
+		provider = get_provider()
+	except Exception as exc:
+		# Nothing was requested yet (the account or the settings are not usable), so there is no
+		# request to fail: the error goes in the message.
+		frappe.log_error(title=_("Statement fetch failed: {0}").format(open_bank_account))
+		message["error"] = _failure_text(exc)
+	else:
+		message["results"] = [
+			_summary(_fetch_window(provider, account, getdate(a), getdate(b))) for a, b in parts
+		]
+	frappe.publish_realtime("open_statement_fetched", message, user=frappe.session.user, after_commit=True)
+	return message["results"]
 
 
 def _fetch_window(provider, account, start: date, end: date):
@@ -82,25 +102,48 @@ def _fetch_window(provider, account, start: date, end: date):
 			"requested_at": now_datetime(),
 			"requested_by": frappe.session.user,
 		}
-	).insert()
+	)
+	request.flags.from_service = True
+	request.insert()
+	frappe.db.savepoint(WINDOW_SAVEPOINT)
+	try:
+		_request_window(provider, account, request, start, end)
+	except Exception as exc:
+		# Any error after the request was saved (an import conflict, a line ERPNext refuses, a bug)
+		# fails this window only. The rollback removes what it imported; the request stays, as Failed,
+		# so the user sees why. The other windows still run.
+		frappe.db.rollback(save_point=WINDOW_SAVEPOINT)
+		frappe.clear_last_message()
+		if not isinstance(exc, frappe.ValidationError):
+			frappe.log_error(title=_("Statement request failed: {0}").format(request.name))
+		# The failed save may have changed the document in memory; the database has the saved copy.
+		request.reload()
+		request.flags.from_service = True
+		request.status = "Failed"
+		request.error_message = _failure_text(exc)
+		request.save()
+	return request
+
+
+def _request_window(provider, account, request, start: date, end: date) -> None:
 	try:
 		response = provider.request_statement(account.open_bank_account_id, start, end)
 	except BankingProviderError as exc:
 		request.status = "Failed"
 		request.error_message = _error_text(exc)
 		request.save()
-		return request
+		return
 	request.request_id = response.request_id
 	request.mode = response.mode
 	if response.mode == "Inline":
 		_finish(request, account, response)
 	request.save()
-	return request
 
 
 def poll_request(name: str) -> str:
 	"""Check one asynchronous request. Safe to call repeatedly."""
 	request = frappe.get_doc(REQUEST_DOCTYPE, name, for_update=True)
+	request.flags.from_service = True
 	if request.status != "Pending" or request.mode != "Async" or not request.request_id:
 		return request.status
 	account = frappe.get_doc("Open Bank Account", request.open_bank_account)
@@ -166,12 +209,19 @@ def _finish(request, account, response: StatementResponse) -> None:
 
 
 def _existing_transactions(bank_account: str, keys: list[str]) -> dict:
+	"""A locking read, taken after the account lock. A plain SELECT would return the transaction's
+	snapshot and miss lines another import committed while this one waited for the lock, and
+	ERPNext does not keep transaction_id unique. It needs the (bank_account, transaction_id) index
+	that install.add_indexes creates: without it, the read locks every Bank Transaction."""
 	if not keys:
 		return {}
-	rows = frappe.get_all(
-		"Bank Transaction",
-		filters={"bank_account": bank_account, "transaction_id": ["in", keys], "docstatus": ["<", 2]},
-		fields=["name", "status", "transaction_id"],
+	table = frappe.qb.DocType("Bank Transaction")
+	rows = (
+		frappe.qb.from_(table)
+		.select(table.name, table.status, table.transaction_id)
+		.where((table.bank_account == bank_account) & table.transaction_id.isin(keys) & (table.docstatus < 2))
+		.for_update()
+		.run(as_dict=True)
 	)
 	return {row.transaction_id: row for row in rows}
 
@@ -199,7 +249,22 @@ def import_lines(account, lines: list[StatementLine]) -> dict:
 	currency = account.currency or frappe.get_cached_value(
 		"Company", bank_account.company, "default_currency"
 	)
-	existing = _existing_transactions(bank_account.name, [line.transaction_id for line in lines])
+	try:
+		existing = _existing_transactions(bank_account.name, [line.transaction_id for line in lines])
+	except frappe.QueryDeadlockError:
+		# A Bank Transaction for one of these lines was saved after this job started: another import
+		# added it, or a user reconciled it. MariaDB 11.6+ (innodb_snapshot_isolation) refuses the
+		# locking read instead of returning the new rows. With the index, only rows of these lines
+		# are read, so a change to any other Bank Transaction does not cause this. Nothing was
+		# imported here; a new run sees the committed lines and skips them. The scheduled poll
+		# retries a Pending request by itself.
+		frappe.throw(
+			_(
+				"A bank transaction for these statement lines was saved by another import or a reconciliation while this import ran. Fetch the statement again: lines already imported are skipped."
+			),
+			StatementImportConflict,
+			title=_("Try Again"),
+		)
 
 	for line in lines:
 		found = existing.get(line.transaction_id)
@@ -257,3 +322,11 @@ def _summary(request) -> dict:
 def _error_text(exc: BankingProviderError) -> str:
 	prefix = exc.code or exc.http_status or ""
 	return f"{prefix} {exc!s}".strip()
+
+
+def _failure_text(exc: Exception) -> str:
+	if isinstance(exc, BankingProviderError):
+		return _error_text(exc)
+	return (strip_html(str(exc)) or _("The statement could not be imported: {0}").format(type(exc).__name__))[
+		:500
+	]

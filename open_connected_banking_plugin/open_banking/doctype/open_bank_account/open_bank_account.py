@@ -13,12 +13,25 @@ class OpenBankAccount(Document):
 		self.set_onload("sandbox", sandbox_enabled())
 
 	def validate(self):
+		if not self.flags.from_sync:
+			self.pin_synced_fields()
 		self.display_name = (
 			" - ".join(x for x in (self.bank_label, self.account_number_masked) if x)
 			or self.account_name
 			or self.open_bank_account_id
 		)
 		self.validate_bank_account()
+
+	def pin_synced_fields(self):
+		"""Only the account sync may set what Open reports (status, partner bank, balance, ...). The
+		form shows those fields read-only, but the REST API does not enforce that, so a user save
+		restores them. Users only choose the linked ERPNext Bank Account."""
+		if self.is_new():
+			frappe.throw(_("Open Bank Accounts are created by Sync Accounts."))
+		before = self.get_doc_before_save()
+		for df in self.meta.fields:
+			if df.read_only and df.fieldname != "erp_bank_account":
+				self.set(df.fieldname, before.get(df.fieldname))
 
 	def validate_bank_account(self):
 		if not self.erp_bank_account:

@@ -20,6 +20,15 @@ frappe.listview_settings["Open Payout"] = {
 		return [__(doc.status), colors[doc.status] || "gray", "status,=," + doc.status];
 	},
 	onload(listview) {
+		// Refresh Status checks each payout in a background job; a check that fails says so here.
+		frappe.realtime.off("open_payout_refresh_failed");
+		frappe.realtime.on("open_payout_refresh_failed", (data) => {
+			if (!data || !data.error) return;
+			frappe.show_alert(
+				{ message: frappe.utils.escape_html(data.error), indicator: "red" },
+				10
+			);
+		});
 		const refresh = (names) => {
 			if (!names.length) {
 				frappe.show_alert({ message: __("Nothing to refresh"), indicator: "orange" });
@@ -33,7 +42,9 @@ frappe.listview_settings["Open Payout"] = {
 					const result = r.message || {};
 					const errors = result.errors || [];
 					frappe.show_alert({
-						message: __("Refreshed {0} payout(s)", [result.refreshed || 0]),
+						message: __("Checking {0} payout(s) with Open in the background", [
+							result.queued || 0,
+						]),
 						indicator: errors.length ? "orange" : "green",
 					});
 					if (errors.length) {

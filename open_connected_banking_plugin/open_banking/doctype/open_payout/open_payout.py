@@ -16,6 +16,7 @@ SERVER_FIELDS = (
 	"status",
 	"environment",
 	"merchant_transfer_batch_id",
+	"erp_bank_account",
 	"initiated_by",
 	"initiated_at",
 	"request_sent_at",

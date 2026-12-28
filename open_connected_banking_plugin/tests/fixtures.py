@@ -46,21 +46,43 @@ def ensure_bank() -> str:
 	return BANK
 
 
-def ensure_company_bank_account() -> str:
+def ensure_bank_gl(account_name: str) -> str:
+	"""A bank GL account of _Test Company. ERPNext lets each one back only one Bank Account."""
+	name = frappe.db.get_value("Account", {"account_name": account_name, "company": COMPANY})
+	if name:
+		return name
+	return (
+		frappe.get_doc(
+			{
+				"doctype": "Account",
+				"account_name": account_name,
+				"company": COMPANY,
+				"parent_account": frappe.db.get_value("Account", BANK_GL, "parent_account"),
+				"account_type": "Bank",
+			}
+		)
+		.insert()
+		.name
+	)
+
+
+def ensure_company_bank_account(
+	account_name: str = "_Test CB Current", number: str = "000111222333", gl_account: str = BANK_GL
+) -> str:
 	ensure_bank()
-	name = frappe.db.get_value("Bank Account", {"account_name": "_Test CB Current", "bank": BANK})
+	name = frappe.db.get_value("Bank Account", {"account_name": account_name, "bank": BANK})
 	if name:
 		return name
 	return (
 		frappe.get_doc(
 			{
 				"doctype": "Bank Account",
-				"account_name": "_Test CB Current",
+				"account_name": account_name,
 				"bank": BANK,
 				"is_company_account": 1,
 				"company": COMPANY,
-				"account": BANK_GL,
-				"bank_account_no": "000111222333",
+				"account": gl_account,
+				"bank_account_no": number,
 			}
 		)
 		.insert()
@@ -172,22 +194,20 @@ def make_journal_entry(amount: float, supplier: str = SUPPLIER) -> str:
 def ensure_connected_account(open_bank_account_id: str = "acc-1", partner_bank_id: int = 1) -> str:
 	if frappe.db.exists("Open Bank Account", open_bank_account_id):
 		return open_bank_account_id
-	return (
-		frappe.get_doc(
-			{
-				"doctype": "Open Bank Account",
-				"open_bank_account_id": open_bank_account_id,
-				"account_name": "Current",
-				"account_number_masked": "********2333",
-				"status": "active",
-				"partner_bank_id": partner_bank_id,
-				"is_active_in_open": 1,
-				"erp_bank_account": ensure_company_bank_account(),
-			}
-		)
-		.insert()
-		.name
+	account = frappe.get_doc(
+		{
+			"doctype": "Open Bank Account",
+			"open_bank_account_id": open_bank_account_id,
+			"account_name": "Current",
+			"account_number_masked": "********2333",
+			"status": "active",
+			"partner_bank_id": partner_bank_id,
+			"is_active_in_open": 1,
+			"erp_bank_account": ensure_company_bank_account(),
+		}
 	)
+	account.flags.from_sync = True  # as Sync Accounts creates it
+	return account.insert().name
 
 
 def ensure_payable_account(account_name: str = "_Test CB Payable") -> str:

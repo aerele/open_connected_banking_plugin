@@ -113,6 +113,23 @@ class TestOpenClient(OpenTestCase):
 		self.assertEqual(post.call_count, 1)
 		self.assertFalse(ctx.exception.definitive)
 
+	def test_ambiguous_4xx_is_not_definitive(self):
+		for status in (None, 408, 409, 410, 423, 425, 429, 500, 503):
+			self.assertFalse(BankingProviderError("x", http_status=status).definitive, status)
+		for status in (400, 401, 403, 404, 422):
+			self.assertTrue(BankingProviderError("x", http_status=status).definitive, status)
+
+	@patch("open_connected_banking_plugin.open_banking.client.SESSION.get")
+	@patch("open_connected_banking_plugin.open_banking.client.SESSION.post")
+	def test_money_moving_calls_are_logged_without_redis(self, post, get):
+		post.return_value = get.return_value = response()
+		with patch("open_connected_banking_plugin.open_banking.client.deferred_insert") as deferred:
+			OpenClient().post("/v1/transfer/initiate", {"a": 1}, batch_id="BATCH-DIRECT")
+			deferred.assert_not_called()
+			self.assertTrue(frappe.db.exists("Open API Log", {"batch_id": "BATCH-DIRECT"}))
+			OpenClient().get("/v1/balance")
+			deferred.assert_called_once()
+
 	def test_parse_error_envelope(self):
 		with self.assertRaises(BankingProviderError) as ctx:
 			OpenClient.parse(
@@ -356,6 +373,13 @@ class TestOpenSettings(OpenTestCase):
 		purge_old_api_logs()
 		self.assertFalse(frappe.db.exists("Open API Log", old.name))
 		self.assertTrue(frappe.db.exists("Open API Log", new.name))
+
+		payout_log = frappe.get_doc(
+			{"doctype": "Open API Log", "endpoint": "/transfer", "batch_id": "B-KEEP"}
+		).insert(ignore_permissions=True)
+		payout_log.db_set("creation", add_days(now_datetime(), -400), update_modified=False)
+		purge_old_api_logs()
+		self.assertTrue(frappe.db.exists("Open API Log", payout_log.name))
 
 		frappe.db.set_single_value("Open Settings", "log_retention_days", 0)
 		new.db_set("creation", add_days(now_datetime(), -400), update_modified=False)
