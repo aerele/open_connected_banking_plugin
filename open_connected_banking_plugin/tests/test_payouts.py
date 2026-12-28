@@ -3,9 +3,10 @@ from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
-from frappe.utils import flt
+from frappe.utils import add_days, flt, formatdate, getdate, today
 
 from open_connected_banking_plugin.open_banking.api import refresh_payouts
+from open_connected_banking_plugin.open_banking.open_provider import OpenProvider
 from open_connected_banking_plugin.open_banking.providers import BankingProviderError, TransferResult
 from open_connected_banking_plugin.open_banking.services import payouts
 from open_connected_banking_plugin.open_banking.utils import ACTION_NEEDED, IN_PROGRESS, PAID, REVIEW
@@ -16,6 +17,14 @@ from open_connected_banking_plugin.tests.fake_provider import FakeProvider
 def outstanding(invoice: str) -> float:
 	"""ERPNext's _Test Company applies a default purchase tax, so read the real outstanding."""
 	return flt(frappe.db.get_value("Purchase Invoice", invoice, "outstanding_amount"))
+
+
+def deadlock(*args, **kwargs):
+	"""What MariaDB does to a deadlock victim: it rolls back the whole transaction, then the query fails
+	with error 1213, which Frappe raises as QueryDeadlockError."""
+	frappe.db.rollback()
+	cause = Exception(1213, "Deadlock found when trying to get lock")
+	raise frappe.QueryDeadlockError(cause) from cause
 
 
 class TestPayouts(IntegrationTestCase):
@@ -735,6 +744,121 @@ class TestPayouts(IntegrationTestCase):
 			self.run_refresh_jobs()
 		self.assertFalse([c for c in publish.call_args_list if c.args[0] == "open_payout_refresh_failed"])
 
+	# ---- review section 4: small problems
+
+	def test_draft_save_needs_read_access_to_the_source(self):
+		"""A Draft save reads the invoice's party, amount and hold status, so the check cannot wait for
+		Initiate."""
+		invoice = fixtures.make_invoice(500)
+		has_permission = frappe.has_permission
+
+		def no_invoice_access(doctype=None, ptype="read", doc=None, *args, **kwargs):
+			if doctype == "Purchase Invoice" and doc == invoice:
+				return False
+			return has_permission(doctype, ptype, doc, *args, **kwargs)
+
+		with (
+			patch("frappe.has_permission", side_effect=no_invoice_access),
+			self.assertRaisesRegex(frappe.PermissionError, "read access to Purchase Invoice"),
+		):
+			self.make_payout(invoice)
+
+	def test_draft_save_checks_the_amount_limits(self):
+		"""The maker learns on save, not at Initiate, that RTGS needs 2 lakh or more."""
+		payout = self.make_payout(fixtures.make_invoice(500))
+		payout.transaction_type = "RTGS"
+		with (
+			patch.object(FakeProvider, "validate_line_amount", OpenProvider.validate_line_amount),
+			self.set_user(fixtures.MAKER),
+			self.assertRaisesRegex(frappe.ValidationError, "RTGS is for"),
+		):
+			payout.save()
+
+	def test_wrong_otps_are_limited(self):
+		payout = self.initiate(self.make_payout(fixtures.make_invoice(500)))
+		FakeProvider.submit_status = ("invalid_otp", ACTION_NEEDED)
+		for tries in range(1, payouts.MAX_OTP_REJECTIONS + 1):
+			payout = self.submit(payout)
+			self.assertEqual((payout.status, payout.otp_rejections), ("Awaiting OTP", tries))
+		# A status check reads the same refusal again; it is not another try.
+		ref = payout.payout_lines[0].merchant_txn_ref_id
+		FakeProvider.transfers = [TransferResult(ref, "invalid_otp", ACTION_NEEDED)]
+		payouts.refresh_status(payout)
+		self.assertEqual(frappe.db.get_value("Open Payout", payout.name, "otp_rejections"), tries)
+		with (
+			self.set_user(fixtures.APPROVER),
+			self.assertRaisesRegex(frappe.ValidationError, "Cancel this payout"),
+		):
+			frappe.get_doc("Open Payout", payout.name).submit_otp("123456")
+		with self.set_user(fixtures.MAKER):
+			payout.cancel_payout()
+
+	def test_otp_refused_with_an_http_error_is_counted(self):
+		"""Review of #6: the sandbox refuses a wrong OTP with HTTP 422 and code OPN_CB_FT_017, not with
+		an invalid_otp line status."""
+		payout = self.initiate(self.make_payout(fixtures.make_invoice(500)))
+		FakeProvider.submit_error = BankingProviderError("Invalid OTP", code="OPN_CB_FT_017", http_status=422)
+		with patch.object(FakeProvider, "is_otp_refusal", OpenProvider.is_otp_refusal):
+			payout = self.submit(payout)
+		self.assertEqual((payout.status, payout.otp_rejections), ("Awaiting OTP", 1))
+		# A definitive error that is not about the OTP is not a try.
+		FakeProvider.submit_error = BankingProviderError("Unauthorized", http_status=401)
+		with patch.object(FakeProvider, "is_otp_refusal", OpenProvider.is_otp_refusal):
+			payout = self.submit(payout)
+		self.assertEqual((payout.status, payout.otp_rejections), ("Awaiting OTP", 1))
+
+	def test_payment_entry_in_a_closed_period_is_posted_today(self):
+		"""Review of #6: the OTP day can be in a closed accounting period by the time the Payment Entry
+		is made. ERPNext refuses it, so the entry is posted today with the transfer date in the remarks."""
+		FakeProvider.submit_status = ("pending_from_bank", IN_PROGRESS)
+		payout = self.submit(self.initiate(self.make_payout(fixtures.make_invoice(500))))
+		submitted = getdate(add_days(today(), -40))
+		frappe.db.set_value("Open Payout", payout.name, "submitted_at", f"{submitted} 10:00:00")
+		frappe.get_doc(
+			{
+				"doctype": "Accounting Period",
+				"period_name": f"_Test CB Closed {payout.name}",
+				"company": fixtures.COMPANY,
+				"start_date": add_days(submitted, -1),
+				"end_date": add_days(submitted, 1),
+				"closed_documents": [{"document_type": "Payment Entry", "closed": 1}],
+			}
+		).insert(ignore_permissions=True)
+		ref = payout.payout_lines[0].merchant_txn_ref_id
+		FakeProvider.transfers = [TransferResult(ref, "success", PAID, utr="UTR0078")]
+		payouts.refresh_status(frappe.get_doc("Open Payout", payout.name))
+		entry = frappe.db.get_value("Open Payout Line", {"parent": payout.name}, "payment_entry")
+		self.assertTrue(entry)
+		posting_date, remarks = frappe.db.get_value("Payment Entry", entry, ["posting_date", "remarks"])
+		self.assertEqual(getdate(posting_date), getdate())
+		self.assertIn(formatdate(submitted), remarks)
+
+	def test_payout_sent_to_the_bank_cannot_be_deleted(self):
+		never_sent = self.make_payout(fixtures.make_invoice(500))
+		with self.set_user(fixtures.MAKER):
+			never_sent.cancel_payout()
+		frappe.delete_doc("Open Payout", never_sent.name)
+
+		payout = self.initiate(self.make_payout(fixtures.make_invoice(500)))
+		with self.set_user(fixtures.MAKER):
+			payout.cancel_payout()
+		self.assertEqual(frappe.db.get_value("Open Payout", payout.name, "status"), "Cancelled")
+		with self.assertRaisesRegex(frappe.ValidationError, "never sent to the bank"):
+			frappe.delete_doc("Open Payout", payout.name)
+
+	def test_payment_entry_is_dated_when_the_otp_was_submitted(self):
+		FakeProvider.submit_status = ("pending_from_bank", IN_PROGRESS)
+		payout = self.submit(self.initiate(self.make_payout(fixtures.make_invoice(500))))
+		submitted = add_days(today(), -2)
+		frappe.db.set_value("Open Payout", payout.name, "submitted_at", f"{submitted} 10:00:00")
+		ref = payout.payout_lines[0].merchant_txn_ref_id
+		FakeProvider.transfers = [TransferResult(ref, "success", PAID, utr="UTR0077")]
+		payouts.refresh_status(frappe.get_doc("Open Payout", payout.name))
+		entry = frappe.db.get_value("Open Payout Line", {"parent": payout.name}, "payment_entry")
+		self.assertTrue(entry)
+		dates = frappe.db.get_value("Payment Entry", entry, ["posting_date", "reference_date"])
+		self.assertEqual(tuple(dates), (getdate(submitted), getdate(submitted)))
+
 	# ---- review 2.5: a payment the bank returns after it was paid
 
 	def test_payment_returned_after_completion_is_flagged(self):
@@ -965,7 +1089,10 @@ class TestConcurrentInitiate(IntegrationTestCase):
 	def remove(self, invoice: str, names: list[str]) -> None:
 		frappe.db.rollback()
 		for name in names:
-			frappe.db.set_value("Open Payout", name, "status", "Cancelled")
+			# Test data only: a payout with a batch id is kept as an audit record.
+			frappe.db.set_value(
+				"Open Payout", name, {"status": "Cancelled", "merchant_transfer_batch_id": None}
+			)
 			frappe.delete_doc("Open Payout", name, force=True)
 			frappe.cache.delete_value(f"open_payout_call::initiate::{name}")
 		frappe.get_doc("Purchase Invoice", invoice).cancel()
@@ -1030,3 +1157,19 @@ class TestConcurrentInitiate(IntegrationTestCase):
 	def release_secondary(self) -> None:
 		with self.secondary_connection():
 			frappe.db.rollback()
+
+	def test_status_check_after_a_deadlock_tells_the_user(self):
+		"""Review of PR 5: a deadlock rolls back the whole job, savepoint included. The job must still
+		end cleanly and tell the user. Commits, because the deadlock rolls back the test's data too."""
+		invoice = fixtures.make_invoice(1000)
+		payout = self.draft(invoice)
+		frappe.db.commit()  # nosemgrep: Dont-commit, frappe-manual-commit -- the simulated deadlock rolls back the whole transaction
+		self.addCleanup(self.remove, invoice, [payout])
+		with (
+			patch.object(payouts, "refresh_status", side_effect=deadlock),
+			patch("frappe.publish_realtime") as publish,
+		):
+			payouts.refresh_job(payout, user=fixtures.MAKER)
+		self.assertIn("Deadlock", publish.call_args.args[1]["error"])
+		self.assertEqual(publish.call_args.kwargs["user"], fixtures.MAKER)
+		self.assertTrue(frappe.db.exists("Open Payout", payout))

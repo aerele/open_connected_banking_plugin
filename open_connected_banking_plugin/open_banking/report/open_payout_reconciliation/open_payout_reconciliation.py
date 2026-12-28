@@ -3,16 +3,28 @@
 
 import frappe
 from frappe import _
-from frappe.utils import add_days, flt, getdate
+from frappe.utils import add_days, date_diff, flt, getdate
 
 from open_connected_banking_plugin.open_banking.utils import AMOUNT_TOLERANCE, PAID
 
 AMOUNT_MATCH_DAYS = 7
+# The report matches every payout line in the range against the bank lines, so the range is bounded.
+MAX_RANGE_DAYS = 366
 
 
 def execute(filters=None):
 	filters = frappe._dict(filters or {})
+	validate_filters(filters)
 	return get_columns(), get_data(filters)
+
+
+def validate_filters(filters) -> None:
+	if not filters.get("from_date") or not filters.get("to_date"):
+		frappe.throw(_("Choose a From Date and a To Date."))
+	if getdate(filters.to_date) < getdate(filters.from_date):
+		frappe.throw(_("To Date cannot be before From Date."))
+	if date_diff(filters.to_date, filters.from_date) > MAX_RANGE_DAYS:
+		frappe.throw(_("Choose a range of at most {0} days.").format(MAX_RANGE_DAYS))
 
 
 def get_columns():
@@ -65,11 +77,7 @@ def _payouts(filters) -> dict:
 		conditions["open_bank_account"] = filters.open_bank_account
 	if filters.get("company"):
 		conditions["company"] = filters.company
-	if filters.get("from_date") or filters.get("to_date"):
-		conditions["creation"] = [
-			"between",
-			[filters.get("from_date") or "2000-01-01", filters.get("to_date") or getdate()],
-		]
+	conditions["creation"] = ["between", [filters.from_date, filters.to_date]]
 	rows = frappe.get_list(
 		"Open Payout",
 		filters=conditions,

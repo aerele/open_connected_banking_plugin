@@ -31,6 +31,7 @@
   "request_sent_at",
   "submitted_by",
   "submitted_at",
+  "otp_rejections",
   "last_checked_at",
   "error_message",
   "closed_by",
@@ -118,7 +119,8 @@
    "label": "Status",
    "no_copy": 1,
    "options": "Draft\nInitiating\nAwaiting OTP\nSubmitting\nSubmitted\nCompleted\nPartially Completed\nFailed\nNeeds Review\nCancelled\nClosed",
-   "read_only": 1
+   "read_only": 1,
+   "search_index": 1
   },
   {
    "fieldname": "total_amount",
@@ -217,6 +219,15 @@
    "read_only": 1
   },
   {
+   "default": "0",
+   "description": "How many times the bank refused the OTP for this payout.",
+   "fieldname": "otp_rejections",
+   "fieldtype": "Int",
+   "label": "OTP Rejections",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
    "fieldname": "last_checked_at",
    "fieldtype": "Datetime",
    "label": "Last Checked At",
@@ -256,7 +267,7 @@
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-12-23 10:00:00.000000",
+ "modified": "2026-12-28 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Open Banking",
  "name": "Open Payout",

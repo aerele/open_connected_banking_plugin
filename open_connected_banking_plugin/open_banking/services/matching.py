@@ -6,7 +6,7 @@ from erpnext.accounts.doctype.bank_transaction.bank_transaction import unreconci
 from frappe import _
 from frappe.utils import flt
 
-from open_connected_banking_plugin.open_banking.utils import amounts_equal
+from open_connected_banking_plugin.open_banking.utils import amounts_equal, rollback_to
 
 MATCHED = "Matched"
 UNMATCHED = "Unmatched"
@@ -16,6 +16,9 @@ def _transaction_statuses(request) -> dict[str, str]:
 	names = [row.bank_transaction for row in request.statement_lines if row.bank_transaction]
 	if not names:
 		return {}
+	# get_all: only the status of the Bank Transactions this request created is read. With get_list a
+	# user who cannot read one would see it as open: sync_match_status would store a reconciled line
+	# as Unmatched for everyone, and match_by_utr would try to match it again.
 	rows = frappe.get_all("Bank Transaction", filters={"name": ["in", names]}, fields=["name", "status"])
 	return {row.name: row.status for row in rows}
 
@@ -78,7 +81,16 @@ def _find(candidates: list, gl_account: str, row, used: set) -> tuple[str, float
 	return None
 
 
+def _check_reconcile_access() -> None:
+	"""ERPNext's reconcile and unreconcile functions do not check permissions themselves; the Bank
+	Reconciliation Tool asks for write access on Bank Transaction, and so does this. The candidate
+	Payment Entries are read with the query builder, so read access on Payment Entry is checked too."""
+	frappe.has_permission("Bank Transaction", "write", throw=True)
+	frappe.has_permission("Payment Entry", "read", throw=True)
+
+
 def match_by_utr(request) -> dict:
+	_check_reconcile_access()
 	gl_account = _gl_account(request)
 	statuses = _transaction_statuses(request)
 	open_rows = [
@@ -104,7 +116,7 @@ def match_by_utr(request) -> dict:
 				),
 			)
 		except Exception as exc:
-			frappe.db.rollback(save_point="match_line")
+			rollback_to(exc, "match_line")
 			errors.append(_("Line {0}: {1}").format(row.line_no, str(exc))[:200])
 			continue
 		used.add(payment_entry)
@@ -113,6 +125,7 @@ def match_by_utr(request) -> dict:
 
 
 def remove_match(request, line_nos: list[int]) -> dict:
+	_check_reconcile_access()
 	wanted = {int(n) for n in line_nos}
 	statuses = _transaction_statuses(request)
 	removed, errors = 0, []
@@ -123,7 +136,7 @@ def remove_match(request, line_nos: list[int]) -> dict:
 			frappe.db.savepoint("unmatch_line")
 			unreconcile_transaction(row.bank_transaction)
 		except Exception as exc:
-			frappe.db.rollback(save_point="unmatch_line")
+			rollback_to(exc, "unmatch_line")
 			errors.append(_("Line {0}: {1}").format(row.line_no, str(exc))[:200])
 			continue
 		removed += 1

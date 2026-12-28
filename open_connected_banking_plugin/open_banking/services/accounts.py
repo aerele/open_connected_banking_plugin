@@ -5,6 +5,25 @@ from frappe.utils import now_datetime
 from open_connected_banking_plugin.open_banking.providers import ProviderAccount, get_provider
 
 DOCTYPE = "Open Bank Account"
+# What payouts, statements and the provider read from an account.
+ACCOUNT_FIELDS = (
+	"name",
+	"open_bank_account_id",
+	"partner_bank_id",
+	"status",
+	"is_active_in_open",
+	"erp_bank_account",
+	"company",
+	"currency",
+)
+
+
+def connected_account(name: str, for_update: bool = False) -> frappe._dict:
+	"""The account's fields, read without loading the document."""
+	account = frappe.db.get_value(DOCTYPE, name, ACCOUNT_FIELDS, as_dict=True, for_update=for_update)
+	if not account:
+		frappe.throw(_("Open Bank Account {0} was not found.").format(name), frappe.DoesNotExistError)
+	return account
 
 
 def _values(account: ProviderAccount) -> dict:
@@ -29,6 +48,8 @@ def sync_accounts() -> dict:
 	deleted, and only after every page was fetched."""
 	result = {"total": 0, "created": 0, "updated": 0, "no_longer_in_open": 0}
 	now = now_datetime()
+	# get_all: the sync must see every account, or one the user cannot read would be inserted again.
+	# The callers check permission first (api.sync_accounts) or are the scheduler.
 	existing = set(frappe.get_all(DOCTYPE, pluck="name"))
 	seen = set()
 	for account in get_provider().list_accounts():
@@ -66,6 +87,7 @@ def refresh_balances(open_bank_account: str | None = None) -> dict:
 		frappe.throw(_("Open Bank Account {0} was not found.").format(open_bank_account))
 	result = {"updated": 0, "not_synced": 0}
 	now = now_datetime()
+	# get_all for the same reason as in sync_accounts: balances are stored for every known account.
 	known = set(frappe.get_all(DOCTYPE, pluck="name"))
 	for account_id, balance in get_provider().list_balances(open_bank_account):
 		if account_id not in known:

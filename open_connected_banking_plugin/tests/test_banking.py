@@ -14,6 +14,7 @@ from open_connected_banking_plugin.open_banking.providers import (
 	StatementResponse,
 )
 from open_connected_banking_plugin.open_banking.services import accounts, matching, payouts, statements
+from open_connected_banking_plugin.open_banking.utils import transaction_lost
 from open_connected_banking_plugin.tests import fixtures
 from open_connected_banking_plugin.tests.fake_provider import FakeProvider
 
@@ -30,6 +31,7 @@ def line(transaction_id: str, amount: float, direction: str = "Debit", reference
 	)
 
 
+REPORT_DATES = {"from_date": add_days(today(), -30), "to_date": today()}
 EMPTY_IMPORT = {"imported": 0, "skipped": 0, "failed": 0, "errors": [], "rows": []}
 
 
@@ -316,10 +318,74 @@ class TestMatching(BankingTestCase):
 class TestReportPermissions(BankingTestCase):
 	def test_report_only_shows_permitted_payouts(self):
 		with self.set_user(fixtures.ACCOUNTANT), self.assertRaises(frappe.PermissionError):
-			run("Open Payout Reconciliation", filters={})
+			run("Open Payout Reconciliation", filters=REPORT_DATES)
 		with self.set_user(fixtures.VIEWER):
-			result = run("Open Payout Reconciliation", filters={})
+			result = run("Open Payout Reconciliation", filters=REPORT_DATES)
 		self.assertIn("result", result)
+
+	def test_report_needs_a_bounded_range(self):
+		"""Review section 4: without dates the report read every payout line."""
+		with self.assertRaisesRegex(frappe.ValidationError, "From Date"):
+			run("Open Payout Reconciliation", filters={})
+		with self.assertRaisesRegex(frappe.ValidationError, "at most"):
+			run(
+				"Open Payout Reconciliation",
+				filters={"from_date": add_days(today(), -400), "to_date": today()},
+			)
+
+
+class TestSmallReviewItems(BankingTestCase):
+	"""Review section 4."""
+
+	def test_matching_needs_bank_transaction_write_access(self):
+		"""ERPNext's reconcile function checks no permission, so matching must."""
+		FakeProvider.statement = StatementResponse("Inline", lines=[line("P1", 10)])
+		request = frappe.get_doc("Open Statement Request", self.fetch()["results"][0]["name"])
+		for action in (lambda: matching.match_by_utr(request), lambda: matching.remove_match(request, [1])):
+			with self.set_user(fixtures.VIEWER), self.assertRaises(frappe.PermissionError):
+				action()
+
+	def test_match_status_is_read_for_every_user(self):
+		"""Review of #6: with get_list, a user who cannot read a Bank Transaction would see a reconciled
+		line as open, and the request would store it as Unmatched for everyone."""
+		FakeProvider.statement = StatementResponse("Inline", lines=[line("V1", 10)])
+		request = frappe.get_doc("Open Statement Request", self.fetch()["results"][0]["name"])
+		transaction = request.statement_lines[0].bank_transaction
+		with self.set_user(fixtures.VIEWER):
+			statuses = matching._transaction_statuses(request)
+		self.assertIn(transaction, statuses)
+
+	def test_indexes(self):
+		indexed = {
+			"tabOpen Payout": "status",
+			"tabOpen Payout Line": "bank_txn_ref_id",
+			"tabOpen Statement Request": "status",
+		}
+		for table, column in indexed.items():
+			self.assertTrue(frappe.db.get_column_index(table, column), f"{table}.{column}")
+		self.assertTrue(frappe.db.get_column_index("tabOpen Bank Account", "erp_bank_account", unique=True))
+
+	def test_one_open_account_per_erpnext_bank_account_in_the_database(self):
+		"""The form check can be skipped by two saves at the same moment; the unique index cannot."""
+		bank_account = frappe.db.get_value("Open Bank Account", self.account, "erp_bank_account")
+		other = fixtures.ensure_connected_account("acc-unique-test", linked=False)
+		with self.assertRaisesRegex(Exception, "Duplicate entry"):
+			frappe.db.set_value("Open Bank Account", other, "erp_bank_account", bank_account)
+
+	def test_deadlock_and_refused_read_lose_the_transaction(self):
+		def wrapped(code):
+			try:
+				raise Exception(code, "error")
+			except Exception as cause:
+				try:
+					raise frappe.QueryDeadlockError(cause) from cause
+				except frappe.QueryDeadlockError as exc:
+					return exc
+
+		self.assertTrue(transaction_lost(wrapped(1213)))
+		self.assertTrue(transaction_lost(wrapped(1020)))
+		self.assertFalse(transaction_lost(wrapped(1205)))
+		self.assertFalse(transaction_lost(frappe.ValidationError("no")))
 
 
 class TestConcurrentStatementImport(BankingTestCase):
@@ -370,6 +436,58 @@ class TestConcurrentStatementImport(BankingTestCase):
 				statements.import_lines(account, [line("RACE-1", 70)])
 		filters = {"bank_account": bank_account, "transaction_id": "RACE-1", "docstatus": 1}
 		self.assertEqual(frappe.db.count("Bank Transaction", filters), 1)
+
+	def test_fetch_refused_under_snapshot_isolation_is_saved_as_failed(self):
+		"""Error 1020 rolls back the whole job, savepoint included (MariaDB says "SAVEPOINT does not
+		exist" after it). The request is saved as Failed in a new transaction, with the reason."""
+		_account, _bank_account = self.race("ON")
+		FakeProvider.statement = StatementResponse("Inline", lines=[line("RACE-1", 70)])
+		with self.primary_connection(), patch("frappe.publish_realtime"):
+			results = statements.run_windows(self.account, [(today(), today())])
+			self.assertEqual([r["status"] for r in results], ["Failed"])
+			self.assertIn("while this import ran", results[0]["error_message"])
+			self.assertIn("Nothing from this fetch was saved", results[0]["error_message"])
+			self.assertEqual(
+				frappe.db.get_value("Open Statement Request", results[0]["name"], "status"), "Failed"
+			)
+
+	def test_deadlock_fails_every_window_of_the_fetch(self):
+		"""Review of PR 5: a deadlock rolls back the whole job, savepoints included, so the windows done
+		before it are gone too. Every window is saved as Failed and the user is told. Commits, because
+		the deadlock rolls back the test's data too."""
+		account = frappe.get_doc("Open Bank Account", self.account)
+		frappe.db.commit()  # nosemgrep: Dont-commit, frappe-manual-commit -- the simulated deadlock rolls back the whole transaction
+		self.addCleanup(self.remove, account.erp_bank_account, "DEAD-1")
+		FakeProvider.statement = StatementResponse("Inline", lines=[line("DEAD-1", 10)])
+		finish = statements._finish
+		calls = []
+
+		def deadlock_in_second_window(request, account, response):
+			calls.append(request.name)
+			if len(calls) == 2:
+				frappe.db.rollback()
+				cause = Exception(1213, "Deadlock found when trying to get lock")
+				raise frappe.QueryDeadlockError(cause) from cause
+			finish(request, account, response)
+
+		parts = [
+			(str(add_days(today(), -40)), str(add_days(today(), -11))),
+			(str(add_days(today(), -10)), today()),
+		]
+		with (
+			patch.object(statements, "_finish", side_effect=deadlock_in_second_window),
+			patch("frappe.publish_realtime") as publish,
+		):
+			results = statements.run_windows(self.account, parts)
+		self.assertEqual([r["status"] for r in results], ["Failed", "Failed"])
+		self.assertTrue(all("deadlock" in r["error_message"] for r in results))
+		self.assertEqual(publish.call_args.args[1]["results"], results)
+		filters = {"bank_account": account.erp_bank_account, "transaction_id": "DEAD-1"}
+		self.assertFalse(frappe.db.exists("Bank Transaction", filters))
+		for result in results:
+			self.assertEqual(
+				frappe.db.get_value("Open Statement Request", result["name"], "status"), "Failed"
+			)
 
 	def test_bank_transaction_has_the_import_index(self):
 		self.assertTrue(frappe.db.has_index("tabBank Transaction", "bank_account_transaction_id_index"))

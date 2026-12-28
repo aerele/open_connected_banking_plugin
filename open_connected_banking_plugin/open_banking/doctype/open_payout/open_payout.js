@@ -63,7 +63,10 @@ frappe.ui.form.on("Open Payout", {
 			if (!data || data.name !== frm.doc.name) return;
 			if (data.message) {
 				frappe.show_alert(
-					{ message: data.message, indicator: data.failed ? "red" : "green" },
+					{
+						message: frappe.utils.escape_html(data.message),
+						indicator: data.failed ? "red" : "green",
+					},
 					8
 				);
 			}
@@ -198,11 +201,14 @@ open_payout.call = function (frm, method, args) {
 		if (result.error) {
 			frappe.msgprint({
 				title: __("Not Completed"),
-				message: result.error,
+				message: frappe.utils.escape_html(result.error),
 				indicator: "red",
 			});
 		} else if (result.message) {
-			frappe.show_alert({ message: result.message, indicator: "green" });
+			frappe.show_alert({
+				message: frappe.utils.escape_html(result.message),
+				indicator: "green",
+			});
 		}
 		await frm.reload_doc();
 	});
@@ -373,7 +379,8 @@ open_payout.submit_otp = async function (frm) {
 				read_only: 1,
 				default: frm.doc.total_amount,
 			},
-			{ fieldname: "otp", fieldtype: "Data", label: __("OTP"), reqd: 1 },
+			// Password: the OTP is not shown on screen.
+			{ fieldname: "otp", fieldtype: "Password", label: __("OTP"), reqd: 1 },
 			{
 				fieldname: "transaction_token",
 				fieldtype: "Data",

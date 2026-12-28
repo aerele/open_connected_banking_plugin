@@ -22,7 +22,7 @@ import frappe
 from erpnext.accounts.doctype.payment_entry.payment_entry import get_outstanding_on_journal_entry
 from erpnext.accounts.party import get_party_account
 from frappe import _
-from frappe.utils import add_to_date, cint, flt, fmt_money, now_datetime, strip_html, today
+from frappe.utils import add_to_date, cint, flt, fmt_money, formatdate, getdate, now_datetime, strip_html
 from frappe.utils.password import get_encryption_key
 
 from open_connected_banking_plugin.open_banking.providers import (
@@ -31,6 +31,7 @@ from open_connected_banking_plugin.open_banking.providers import (
 	TransferResult,
 	get_provider,
 )
+from open_connected_banking_plugin.open_banking.services.accounts import connected_account
 from open_connected_banking_plugin.open_banking.utils import (
 	ACTION_NEEDED,
 	AMOUNT_TOLERANCE,
@@ -41,7 +42,10 @@ from open_connected_banking_plugin.open_banking.utils import (
 	REVIEW,
 	derive_status,
 	mask_account_number,
+	rollback_after,
+	rollback_to,
 	sandbox_enabled,
+	transaction_lost,
 )
 
 DOCTYPE = "Open Payout"
@@ -58,6 +62,9 @@ STALE_CALL_MINUTES = 15
 # A payout whose status has not changed for this long goes to Needs Review, so an approver sees it.
 # The scheduler keeps checking it for this long again; Refresh Status always works.
 POLL_FOR_DAYS = 3
+# Wrong OTPs the bank may refuse before the payout must be cancelled and initiated again. Banks lock
+# the approval after a few wrong tries; stopping here keeps the approver from reaching that lock.
+MAX_OTP_REJECTIONS = 3
 # A bank can return a payment after reporting it paid, so settled payouts are checked again for
 # this long after the OTP was submitted.
 RETURN_WATCH_DAYS = 7
@@ -133,6 +140,8 @@ def source_info(doctype: str, name: str) -> dict:
 		}
 	doc = frappe.db.get_value(doctype, name, ["docstatus", "company"], as_dict=True)
 	_must_be_submitted(doctype, name, doc)
+	# get_all: the caller checked read access on the Journal Entry; these are its own rows, and only
+	# the party is read.
 	rows = frappe.get_all(
 		"Journal Entry Account",
 		filters={
@@ -182,6 +191,8 @@ def party_bank_account(party_type: str, party: str) -> dict:
 	"""The party's default ERPNext Bank Account, for prefilling a payout line."""
 	if party_type not in PARTY_TYPES:
 		frappe.throw(_("Party type must be Supplier or Employee."))
+	# get_all: the caller checked read access on the party. A payout maker need not read Bank
+	# Account, and only the masked number and the IFSC leave this function.
 	rows = frappe.get_all(
 		"Bank Account",
 		filters={"party_type": party_type, "party": party, "disabled": 0},
@@ -216,6 +227,7 @@ def validate_draft(doc) -> None:
 	)
 	seen, total = set(), 0.0
 	bill_groups = set()
+	provider = get_provider()
 	for line in doc.payout_lines:
 		line.vendor_name = (line.vendor_name or "").strip()
 		line.open_beneficiary_id = (line.open_beneficiary_id or "").strip()
@@ -245,6 +257,7 @@ def validate_draft(doc) -> None:
 			line.party_type, line.party = info["party_type"], info["party"]
 		if flt(line.amount) <= 0:
 			frappe.throw(_("Row {0}: the amount must be greater than zero.").format(line.idx))
+		provider.validate_line_amount(doc.transaction_type, line.idx, flt(line.amount))
 		_validate_beneficiary_account(line, accounts.get(line.beneficiary_bank_account))
 		total += flt(line.amount)
 	doc.set("bills", [bill for bill in doc.get("bills") or [] if bill.bill_group in bill_groups])
@@ -264,6 +277,8 @@ def _set_beneficiary_details(doc) -> dict:
 
 
 def _bank_accounts(names) -> dict:
+	"""For validation: every account on the lines must be found, whatever the user can read. Each is
+	checked to belong to the line's party, and only the masked number is stored."""
 	if not names:
 		return {}
 	rows = frappe.get_all(
@@ -373,6 +388,8 @@ INVOICE_FIELDS = (
 
 
 def _purchase_invoices(names) -> dict:
+	"""For validation, after check_source_access: hold, currency and company must be read even if a
+	user permission hides a field."""
 	if not names:
 		return {}
 	rows = frappe.get_all(
@@ -599,7 +616,7 @@ def _source_unpaid(line, source) -> float:
 
 
 def _connected_account(doc):
-	return frappe.get_doc("Open Bank Account", doc.open_bank_account)
+	return connected_account(doc.open_bank_account)
 
 
 def beneficiary_fingerprint(account_number: str, ifsc: str, beneficiary_id: str) -> str:
@@ -777,6 +794,13 @@ def submit_otp(
 		frappe.throw(_("This payout is not waiting for an OTP."))
 	if frappe.session.user == doc.initiated_by:
 		frappe.throw(_("The person who initiated a payout cannot approve it."), frappe.PermissionError)
+	if cint(doc.otp_rejections) >= MAX_OTP_REJECTIONS:
+		frappe.throw(
+			_("The bank refused the OTP {0} times. Cancel this payout and initiate it again.").format(
+				doc.otp_rejections
+			),
+			title=_("Too Many Tries"),
+		)
 	check_source_access(doc, _("approve"))
 	provider = get_provider()
 	provider.validate_otp_inputs(doc, transaction_token, beneficiary_lei)
@@ -824,6 +848,10 @@ def run_submit(name: str) -> None:
 		return
 	apply_results(doc, results)
 	set_status(doc, "submitted")
+	if doc.status == "Awaiting OTP":
+		# The bank refused this OTP in the line statuses. Counted here, not in set_status, which every
+		# refresh calls. A refusal sent as an HTTP error is counted in _after_failed_call.
+		doc.otp_rejections = cint(doc.otp_rejections) + 1
 	doc.last_checked_at = now_datetime()
 	save_internal(doc)
 	if doc.status == "Awaiting OTP":
@@ -944,6 +972,7 @@ def stale_payouts(changed_since=None) -> list[str]:
 	"""In-flight payouts whose provider call should have finished long ago."""
 	cutoff = add_to_date(now_datetime(), minutes=-STALE_CALL_MINUTES)
 	modified = ["between", [changed_since, cutoff]] if changed_since else ["<", cutoff]
+	# get_all: the scheduler and the status check need every stuck payout, not those a user can read.
 	return frappe.get_all(
 		DOCTYPE,
 		filters={"status": ["in", list(IN_FLIGHT)], "modified": modified},
@@ -957,6 +986,7 @@ def poll_in_flight() -> None:
 	without a sign would leave a later bank result unread."""
 	since = add_to_date(now_datetime(), days=-POLL_FOR_DAYS)
 	_flag_quiet_payouts(since)
+	# get_all here and below: scheduler jobs, which run for every payout.
 	names = frappe.get_all(
 		DOCTYPE,
 		filters={
@@ -1006,7 +1036,8 @@ def refresh_job(name: str, settled: bool = False, user: str | None = None) -> No
 		frappe.db.savepoint("payout_refresh")
 		error = refresh_status(frappe.get_doc(DOCTYPE, name), settled=settled).get("error")
 	except Exception as exc:
-		frappe.db.rollback(save_point="payout_refresh")
+		# After a deadlock the database has already undone the job; the next check tries again.
+		rollback_after(exc, "payout_refresh")
 		frappe.log_error(title=_("Payout status check failed: {0}").format(name))
 		error = strip_html(str(exc))[:500] or type(exc).__name__
 	if error and user:
@@ -1042,8 +1073,8 @@ def _flag_quiet_payouts(since) -> None:
 			doc.error_message = message
 			save_internal(doc)
 			_notify(doc, message, failed=True)
-		except Exception:
-			frappe.db.rollback(save_point="payout_quiet")
+		except Exception as exc:
+			rollback_to(exc, "payout_quiet")
 			frappe.log_error(title=_("Payout status poll failed: {0}").format(name))
 
 
@@ -1097,6 +1128,9 @@ def _after_failed_call(doc, provider, exc: Exception, back_to: str) -> None:
 			_reset_to_draft(doc)
 		else:
 			doc.submitted_by, doc.submitted_at = None, None
+			if provider.is_otp_refusal(exc):
+				# Open refuses a wrong OTP with an HTTP error (422, OPN_CB_FT_017), not a line status.
+				doc.otp_rejections = cint(doc.otp_rejections) + 1
 	else:
 		doc.status = "Needs Review"
 	save_internal(doc)
@@ -1108,6 +1142,7 @@ def _reset_to_draft(doc) -> None:
 	doc.merchant_transfer_batch_id = None
 	doc.erp_bank_account = None
 	doc.request_sent_at = None
+	doc.otp_rejections = 0
 	for line in doc.payout_lines:
 		line.merchant_txn_ref_id = None
 		line.beneficiary_fingerprint = None
@@ -1163,7 +1198,7 @@ def process_paid_lines(doc, allow_missing_reference: bool = False) -> int:
 			line.error_message = None
 			created += 1
 		except Exception as exc:
-			frappe.db.rollback(save_point="payout_payment_entry")
+			rollback_to(exc, "payout_payment_entry")
 			reason = str(exc).strip()
 			if not reason:
 				# Some errors, such as a bare PermissionError, carry no text.
@@ -1175,7 +1210,49 @@ def process_paid_lines(doc, allow_missing_reference: bool = False) -> int:
 	return created
 
 
+def transfer_date(doc):
+	"""The date the money left the account, for the Payment Entry. Open's transfer status has no date,
+	so it is the day the OTP was submitted: the bank pays from then, and NEFT, RTGS and IMPS settle the
+	same working day. A Payment Entry made days later (a re-check, or Create Payment Entries) must not
+	carry the later date. If ERPNext refuses this date, _make_payment_entry posts today instead."""
+	return getdate(doc.submitted_at) if doc.submitted_at else getdate()
+
+
 def _make_payment_entry(doc, account, line, reference_no: str) -> str:
+	transferred = transfer_date(doc)
+	entry = _new_payment_entry(doc, account, line, reference_no, transferred)
+	if transferred == getdate():
+		_post(entry)
+		return entry.name
+	frappe.db.savepoint("payment_entry_date")
+	try:
+		_post(entry)
+	except frappe.ValidationError as exc:
+		if transaction_lost(exc):
+			raise
+		# ERPNext refused the transfer date: it is in a closed accounting period, before the frozen
+		# date, or the like. Post it today and keep the transfer date in the remarks; if today is
+		# refused too, that error is a real one and goes to the line.
+		frappe.db.rollback(save_point="payment_entry_date")
+		frappe.clear_last_message()
+		entry = _new_payment_entry(doc, account, line, reference_no, getdate())
+		entry.custom_remarks = 1
+		entry.remarks = _(
+			"Paid by the bank on {0} (reference {1}). Posted on {2}, because ERPNext refused {0}: {3}"
+		).format(formatdate(transferred), reference_no, formatdate(getdate()), strip_html(str(exc)))[:1000]
+		_post(entry)
+	return entry.name
+
+
+def _post(entry) -> None:
+	# The bank has already moved the money. The approver's payout role governs this posting, not
+	# their Payment Entry rights, so the voucher is posted without a permission check.
+	entry.flags.ignore_permissions = True
+	entry.insert()
+	entry.submit()
+
+
+def _new_payment_entry(doc, account, line, reference_no: str, posting_date):
 	bank_account = frappe.get_cached_doc("Bank Account", doc.erp_bank_account or account.erp_bank_account)
 	if not bank_account.account:
 		frappe.throw(_("ERPNext Bank Account {0} has no GL account.").format(bank_account.name))
@@ -1183,14 +1260,14 @@ def _make_payment_entry(doc, account, line, reference_no: str) -> str:
 	entry = frappe.new_doc("Payment Entry")
 	entry.payment_type = "Pay"
 	entry.company = bank_account.company
-	entry.posting_date = today()
+	entry.posting_date = posting_date
 	entry.party_type, entry.party = line.party_type, line.party
 	entry.bank_account = bank_account.name
 	entry.paid_from = bank_account.account
 	entry.paid_to = _party_account(doc, line, bank_account.company)
 	entry.paid_amount = entry.received_amount = amount
 	entry.reference_no = reference_no
-	entry.reference_date = today()
+	entry.reference_date = entry.posting_date
 	if line.is_bill_payment:
 		bills = [bill for bill in doc.bills if bill.bill_group == line.bill_group]
 		outstanding = {
@@ -1225,12 +1302,7 @@ def _make_payment_entry(doc, account, line, reference_no: str) -> str:
 				"allocated_amount": amount,
 			},
 		)
-	# The bank has already moved the money. The approver's payout role governs this posting, not
-	# their Payment Entry rights, so the voucher is posted without a permission check.
-	entry.flags.ignore_permissions = True
-	entry.insert()
-	entry.submit()
-	return entry.name
+	return entry
 
 
 def _party_account(doc, line, company: str) -> str:
@@ -1238,6 +1310,7 @@ def _party_account(doc, line, company: str) -> str:
 	whose party account differs from its references', so the party default is only a fallback."""
 	if line.is_bill_payment:
 		names = [bill.reference_name for bill in doc.bills if bill.bill_group == line.bill_group]
+		# get_all here and below: the poster's read access was checked (check_source_access).
 		accounts = set(frappe.get_all("Purchase Invoice", filters={"name": ["in", names]}, pluck="credit_to"))
 	elif line.source_doctype == "Purchase Invoice":
 		accounts = {frappe.db.get_value("Purchase Invoice", line.source_name, "credit_to")}

@@ -16,6 +16,8 @@
   "secret_key",
   "defaults_section",
   "default_transaction_type",
+  "rtgs_minimum",
+  "imps_maximum",
   "auto_sync_enabled",
   "log_retention_days",
   "logging_section",
@@ -87,6 +89,22 @@
    "options": "NEFT\nRTGS\nIMPS\nICICI To ICICI\nICICI Own Account"
   },
   {
+   "default": "200000",
+   "description": "RTGS lines below this amount are refused. Empty uses the RBI minimum, 2,00,000.",
+   "fieldname": "rtgs_minimum",
+   "fieldtype": "Currency",
+   "label": "RTGS Minimum (INR)",
+   "non_negative": 1
+  },
+  {
+   "default": "500000",
+   "description": "IMPS lines above this amount are refused. Empty uses the RBI maximum, 5,00,000.",
+   "fieldname": "imps_maximum",
+   "fieldtype": "Currency",
+   "label": "IMPS Maximum (INR)",
+   "non_negative": 1
+  },
+  {
    "default": "0",
    "description": "Sync accounts daily and refresh balances hourly.",
    "fieldname": "auto_sync_enabled",
@@ -141,7 +159,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-23 10:00:00.000000",
+ "modified": "2026-12-28 15:00:00.000000",
  "modified_by": "Administrator",
  "module": "Open Banking",
  "name": "Open Settings",

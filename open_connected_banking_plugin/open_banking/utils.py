@@ -98,3 +98,39 @@ def derive_status(classes: list[str | None], phase: str) -> str:
 def sandbox_enabled() -> bool:
 	"""True only on sites that opt in with `bench --site <site> set-config open_sandbox_enabled 1`."""
 	return bool(frappe.conf.get("open_sandbox_enabled"))
+
+
+# MariaDB errors after which the whole transaction is rolled back, savepoints included: 1213
+# (ER_LOCK_DEADLOCK) and 1020 (ER_CHECKREAD, a locking read refused under innodb_snapshot_isolation).
+# Frappe raises both as QueryDeadlockError.
+TRANSACTION_LOST_ERRORS = frozenset({1213, 1020})
+
+
+def transaction_lost(exc: BaseException) -> bool:
+	"""True when the database rolled back the whole transaction (TRANSACTION_LOST_ERRORS), so a
+	rollback to a savepoint fails. Other errors undo only the failed statement."""
+	seen = set()
+	while exc is not None and id(exc) not in seen:
+		seen.add(id(exc))
+		if exc.args and exc.args[0] in TRANSACTION_LOST_ERRORS:
+			return True
+		exc = exc.__cause__ or exc.__context__
+	return False
+
+
+def rollback_after(exc: BaseException, savepoint: str) -> None:
+	"""Undo the work since `savepoint`, or, after an error that already undid the whole transaction,
+	start a clean one."""
+	if transaction_lost(exc):
+		frappe.db.rollback()
+	else:
+		frappe.db.rollback(save_point=savepoint)
+
+
+def rollback_to(exc: BaseException, savepoint: str) -> None:
+	"""For a loop that rolls back one failed item and goes on: undo the item. After an error that undid
+	the whole transaction the earlier items are gone too, so going on would report work that was not
+	saved: raise the error."""
+	if transaction_lost(exc):
+		raise exc
+	frappe.db.rollback(save_point=savepoint)

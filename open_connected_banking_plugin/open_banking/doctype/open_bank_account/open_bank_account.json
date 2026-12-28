@@ -101,7 +101,8 @@
    "fieldname": "erp_bank_account",
    "fieldtype": "Link",
    "label": "ERPNext Bank Account",
-   "options": "Bank Account"
+   "options": "Bank Account",
+   "unique": 1
   },
   {
    "fieldname": "company",
@@ -180,7 +181,7 @@
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-12-23 10:00:00.000000",
+ "modified": "2026-12-28 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Open Banking",
  "name": "Open Bank Account",

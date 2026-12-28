@@ -138,6 +138,14 @@ class BankingProvider:
 	def validate_payout(self, payout, account, lines: list[TransferLine]) -> None:
 		"""Throw when the payout breaks a bank or rail rule of this provider."""
 
+	def is_otp_refusal(self, exc: BankingProviderError) -> bool:
+		"""True when the bank answered an OTP submit with an error that says the OTP was wrong."""
+		return False
+
+	def validate_line_amount(self, transaction_type: str, idx: int, amount: float) -> None:
+		"""Throw when one line's amount is outside the limits of its transfer type. Also runs on every
+		Draft save, so the maker learns before Initiate."""
+
 	def otp_requirements(self, payout) -> OtpRequirements:
 		return OtpRequirements()
 

@@ -191,7 +191,11 @@ def make_journal_entry(amount: float, supplier: str = SUPPLIER) -> str:
 	return entry.name
 
 
-def ensure_connected_account(open_bank_account_id: str = "acc-1", partner_bank_id: int = 1) -> str:
+def ensure_connected_account(
+	open_bank_account_id: str = "acc-1", partner_bank_id: int = 1, linked: bool = True
+) -> str:
+	"""An Open Bank Account. Only one can be linked to the ERPNext Bank Account, so others pass
+	linked=False."""
 	if frappe.db.exists("Open Bank Account", open_bank_account_id):
 		return open_bank_account_id
 	account = frappe.get_doc(
@@ -203,7 +207,7 @@ def ensure_connected_account(open_bank_account_id: str = "acc-1", partner_bank_i
 			"status": "active",
 			"partner_bank_id": partner_bank_id,
 			"is_active_in_open": 1,
-			"erp_bank_account": ensure_company_bank_account(),
+			"erp_bank_account": ensure_company_bank_account() if linked else None,
 		}
 	)
 	account.flags.from_sync = True  # as Sync Accounts creates it
