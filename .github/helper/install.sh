@@ -38,6 +38,16 @@ sed -i 's/socketio:/# socketio:/g' Procfile
 sed -i 's/redis_socketio:/# redis_socketio:/g' Procfile
 
 bench get-app "https://github.com/${frappeuser}/erpnext" --branch "$erpnextbranch" --resolve-deps --skip-assets
+if [ -n "${INSTALL_HRMS}" ]; then
+	# Without --skip-assets: HRMS adds a Vue Component field to Employee, and Frappe refuses it unless
+	# the HRMS build has registered its island (employee profile). HRMS's own CI builds it the same way.
+	# The build also builds HRMS's Studio apps with Frappe's Studio frontend, whose packages (vite)
+	# --skip-assets never installed, so install them first.
+	if [ -f ~/frappe-bench/apps/frappe/studio/frontend/package.json ]; then
+		yarn --cwd ~/frappe-bench/apps/frappe/studio/frontend install
+	fi
+	bench get-app "https://github.com/${frappeuser}/hrms" --branch "$erpnextbranch"
+fi
 bench get-app open_connected_banking_plugin "${GITHUB_WORKSPACE}" --skip-assets
 bench setup requirements --dev
 
@@ -45,4 +55,7 @@ bench start &>> ~/frappe-bench/bench_start.log &
 CI=Yes bench build --app frappe &
 bench --site test_site reinstall --yes
 
+if [ -n "${INSTALL_HRMS}" ]; then
+	bench --verbose --site test_site install-app hrms
+fi
 bench --verbose --site test_site install-app open_connected_banking_plugin

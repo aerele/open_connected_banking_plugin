@@ -37,12 +37,14 @@ The Payment Entry for a paid line is posted as the approver, and ERPNext checks 
 
 ### How a payout works
 
-1. **Draft:** the maker adds Purchase Invoices, Expense Claims, Journal Entries or a group of bills, with the payee's ERPNext Bank Account. Only the masked account number is stored on the payout.
+1. **Draft:** the maker adds Purchase Invoices, Expense Claims, Journal Entries or a group of bills, with the payee's ERPNext Bank Account. Only the masked account number is stored on the payout. Saving a Draft needs read access to each document on it. RTGS lines must be ₹2,00,000 or more and IMPS lines ₹5,00,000 or less, as the bank requires; the Draft save and Initiate both check this, and Open Settings can change the two limits.
 2. **Initiate with Open:** the app locks the documents, checks again that each one can be paid (submitted, not on hold, same company and currency), and checks that no other live payout already covers the same amount. A Journal Entry line is limited to what the entry still owes. The app reads each payee's Bank Account again, shows that account on the payout, and remembers it. The batch is sent to the bank in a background job; if a payee's account changed in the meantime, nothing is sent and the payout goes back to Draft. The status becomes **Awaiting OTP**.
 3. **Enter OTP & Submit:** an approver enters the OTP. It is held in the cache for 10 minutes and never stored in the database. When the bank answers, the **Transfer Result** dialog shows each line's result and UTR.
-4. Paid lines get a submitted Payment Entry, with the bank's UTR as the reference number. Payouts still in progress are polled every 5 minutes. A payout whose status has not changed for 3 days goes to **Needs Review**, so an approver sees it; it is still polled for 3 more days, and **Refresh Status** always works.
+4. Paid lines get a submitted Payment Entry, with the bank's UTR as the reference number. It is dated the day the OTP was submitted, which is when the bank paid, even if it is created later. If ERPNext refuses that date (a closed accounting period, a frozen date), it is dated today and its remarks give the transfer date. Payouts still in progress are polled every 5 minutes. A payout whose status has not changed for 3 days goes to **Needs Review**, so an approver sees it; it is still polled for 3 more days, and **Refresh Status** always works.
 
-If the bank turns down the OTP on every line (`invalid_otp`, `token_expired`), the payout goes back to **Awaiting OTP**: enter the OTP again or cancel the payout.
+If the bank turns down the OTP on every line (`invalid_otp`, `token_expired`), the payout goes back to **Awaiting OTP**: enter the OTP again or cancel the payout. After 3 refused OTPs the payout cannot be approved; cancel it and initiate a new one.
+
+Only a payout that was never sent to the bank can be deleted. A payout cancelled after Initiate stays as the record of its batch.
 
 If the bank returns a payment after reporting it paid, the payout goes to **Needs Review** and the line says which Payment Entry still records it. Cancel that Payment Entry once the money is back; the document can then be paid again.
 
@@ -56,7 +58,9 @@ Statuses: Draft, Initiating, Awaiting OTP, Submitting, Submitted, Completed, Par
 
 **Fetch Statement** imports bank lines as submitted Bank Transactions. It runs in the background and shows the result when it is done; a part that fails is saved as a Failed request with the reason. Ranges longer than 29 days are split into parts. Lines already imported are skipped, so overlapping ranges are safe. Some banks (HDFC on Open) answer asynchronously; those requests stay Pending and are checked every 10 minutes for up to 24 hours.
 
-On a completed Open Statement Request, **Match by UTR** reconciles lines with Payment Entries that carry the same reference number and amount. Anything else can be matched in the Bank Reconciliation Tool.
+On a completed Open Statement Request, **Match by UTR** reconciles lines with Payment Entries that carry the same reference number and amount. It needs write access to Bank Transaction and read access to Payment Entry, as the Bank Reconciliation Tool does. Anything else can be matched in the Bank Reconciliation Tool.
+
+The **Open Payout Reconciliation** report needs a date range of at most one year.
 
 ### Scheduled jobs
 

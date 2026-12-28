@@ -23,6 +23,8 @@ from open_connected_banking_plugin.open_banking.providers import (
 	StatementResponse,
 	get_provider,
 )
+from open_connected_banking_plugin.open_banking.services.accounts import connected_account
+from open_connected_banking_plugin.open_banking.utils import rollback_after, rollback_to, transaction_lost
 
 REQUEST_DOCTYPE = "Open Statement Request"
 PENDING_TIMEOUT_HOURS = 24
@@ -48,7 +50,7 @@ def fetch_statement(open_bank_account: str, from_date, to_date) -> dict:
 		frappe.throw(_("To Date cannot be before From Date."))
 	if end > getdate():
 		frappe.throw(_("To Date cannot be in the future."))
-	account = frappe.get_doc("Open Bank Account", open_bank_account)
+	account = connected_account(open_bank_account)
 	provider = get_provider()
 	if date_diff(end, start) > provider.max_statement_range_days:
 		frappe.throw(_("The range can be at most {0} days.").format(provider.max_statement_range_days))
@@ -76,7 +78,7 @@ def run_windows(open_bank_account: str, parts: list[tuple[str, str]]) -> list[di
 	waits for the result is never left waiting."""
 	message = {"open_bank_account": open_bank_account, "results": []}
 	try:
-		account = frappe.get_doc("Open Bank Account", open_bank_account)
+		account = connected_account(open_bank_account)
 		provider = get_provider()
 	except Exception as exc:
 		# Nothing was requested yet (the account or the settings are not usable), so there is no
@@ -84,34 +86,61 @@ def run_windows(open_bank_account: str, parts: list[tuple[str, str]]) -> list[di
 		frappe.log_error(title=_("Statement fetch failed: {0}").format(open_bank_account))
 		message["error"] = _failure_text(exc)
 	else:
-		message["results"] = [
-			_summary(_fetch_window(provider, account, getdate(a), getdate(b))) for a, b in parts
-		]
+		try:
+			message["results"] = [
+				_summary(_fetch_window(provider, account, getdate(a), getdate(b))) for a, b in parts
+			]
+		except Exception as exc:
+			if not transaction_lost(exc):
+				raise
+			# The database rolled back this whole job, the windows already done included: a deadlock,
+			# or an import conflict (1020). _fetch_window handles every other error. Each window is
+			# saved as Failed, in a new transaction, so the user sees that nothing was kept.
+			frappe.db.rollback()
+			if isinstance(exc, StatementImportConflict):
+				reason = str(exc)
+			else:
+				frappe.log_error(title=_("Statement fetch failed: {0}").format(open_bank_account))
+				reason = _(
+					"The database stopped this fetch to resolve a conflict with another job (deadlock). Fetch the statement again."
+				)
+			error = "{0} {1}".format(reason, _("Nothing from this fetch was saved."))
+			message["results"] = [
+				_summary(_new_request(account, getdate(a), getdate(b), error=error)) for a, b in parts
+			]
 	frappe.publish_realtime("open_statement_fetched", message, user=frappe.session.user, after_commit=True)
 	return message["results"]
 
 
-def _fetch_window(provider, account, start: date, end: date):
+def _new_request(account, start: date, end: date, error: str | None = None):
 	request = frappe.get_doc(
 		{
 			"doctype": REQUEST_DOCTYPE,
 			"open_bank_account": account.name,
 			"from_date": start,
 			"to_date": end,
-			"status": "Pending",
+			"status": "Failed" if error else "Pending",
+			"error_message": error,
 			"requested_at": now_datetime(),
 			"requested_by": frappe.session.user,
 		}
 	)
 	request.flags.from_service = True
-	request.insert()
+	return request.insert()
+
+
+def _fetch_window(provider, account, start: date, end: date):
+	request = _new_request(account, start, end)
 	frappe.db.savepoint(WINDOW_SAVEPOINT)
 	try:
 		_request_window(provider, account, request, start, end)
 	except Exception as exc:
-		# Any error after the request was saved (an import conflict, a line ERPNext refuses, a bug)
-		# fails this window only. The rollback removes what it imported; the request stays, as Failed,
-		# so the user sees why. The other windows still run.
+		if transaction_lost(exc):
+			# The savepoint and the request went with the transaction: run_windows handles it.
+			raise
+		# Any other error after the request was saved (an import conflict, a line ERPNext refuses, a
+		# bug) fails this window only. The rollback removes what it imported; the request stays, as
+		# Failed, so the user sees why. The other windows still run.
 		frappe.db.rollback(save_point=WINDOW_SAVEPOINT)
 		frappe.clear_last_message()
 		if not isinstance(exc, frappe.ValidationError):
@@ -146,7 +175,7 @@ def poll_request(name: str) -> str:
 	request.flags.from_service = True
 	if request.status != "Pending" or request.mode != "Async" or not request.request_id:
 		return request.status
-	account = frappe.get_doc("Open Bank Account", request.open_bank_account)
+	account = connected_account(request.open_bank_account)
 	provider = get_provider()
 	request.retry_count = (request.retry_count or 0) + 1
 	try:
@@ -170,15 +199,18 @@ def poll_request(name: str) -> str:
 	return request.status
 
 
-def poll_pending_requests() -> dict:
-	names = frappe.get_all(REQUEST_DOCTYPE, filters={"status": "Pending", "mode": "Async"}, pluck="name")
+def poll_pending_requests(as_user: bool = False) -> dict:
+	"""Poll every Pending asynchronous request. The scheduler polls all of them; a user (`as_user`)
+	only those they can read."""
+	read = frappe.get_list if as_user else frappe.get_all
+	names = read(REQUEST_DOCTYPE, filters={"status": "Pending", "mode": "Async"}, pluck="name")
 	errors = []
 	for name in names:
 		try:
 			frappe.db.savepoint("statement_poll")
 			poll_request(name)
 		except Exception as exc:
-			frappe.db.rollback(save_point="statement_poll")
+			rollback_after(exc, "statement_poll")
 			errors.append(f"{name}: {exc!s}"[:200])
 			frappe.log_error(title=_("Statement request poll failed: {0}").format(name))
 	return {"checked": len(names), "errors": errors}
@@ -244,7 +276,7 @@ def import_lines(account, lines: list[StatementLine]) -> dict:
 	result = {"imported": 0, "skipped": 0, "failed": 0, "errors": [], "rows": []}
 	if not lines:
 		return result
-	frappe.get_doc("Open Bank Account", account.name, for_update=True)
+	connected_account(account.name, for_update=True)
 	bank_account = frappe.get_cached_doc("Bank Account", account.erp_bank_account)
 	currency = account.currency or frappe.get_cached_value(
 		"Company", bank_account.company, "default_currency"
@@ -254,10 +286,10 @@ def import_lines(account, lines: list[StatementLine]) -> dict:
 	except frappe.QueryDeadlockError:
 		# A Bank Transaction for one of these lines was saved after this job started: another import
 		# added it, or a user reconciled it. MariaDB 11.6+ (innodb_snapshot_isolation) refuses the
-		# locking read instead of returning the new rows. With the index, only rows of these lines
-		# are read, so a change to any other Bank Transaction does not cause this. Nothing was
-		# imported here; a new run sees the committed lines and skips them. The scheduled poll
-		# retries a Pending request by itself.
+		# locking read instead of returning the new rows, and rolls back the whole transaction.
+		# With the index, only rows of these lines are read, so a change to any other Bank
+		# Transaction does not cause this. A new run sees the committed lines and skips them. The
+		# scheduled poll retries a Pending request by itself.
 		frappe.throw(
 			_(
 				"A bank transaction for these statement lines was saved by another import or a reconciliation while this import ran. Fetch the statement again: lines already imported are skipped."
@@ -291,7 +323,7 @@ def import_lines(account, lines: list[StatementLine]) -> dict:
 			transaction.insert()
 			transaction.submit()
 		except Exception as exc:
-			frappe.db.rollback(save_point="statement_line")
+			rollback_to(exc, "statement_line")
 			result["failed"] += 1
 			result["rows"].append(_row(line))
 			result["errors"].append(f"{line.transaction_id}: {exc!s}")

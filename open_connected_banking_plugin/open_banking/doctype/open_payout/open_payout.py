@@ -22,6 +22,7 @@ SERVER_FIELDS = (
 	"request_sent_at",
 	"submitted_by",
 	"submitted_at",
+	"otp_rejections",
 	"last_checked_at",
 	"error_message",
 	"closed_by",
@@ -56,6 +57,10 @@ class OpenPayout(Document):
 			self.status = "Draft"
 			self.environment = get_provider().get_environment()
 		if self.status == "Draft":
+			if not self.flags.payout_flow_update:
+				# A Draft save reads each document's party, amount and hold status, so the user must
+				# be able to read it now, not only at Initiate.
+				payouts.check_source_access(self, _("save"))
 			payouts.validate_draft(self)
 		self.payout_count = len(self.payout_lines)
 		self.successful_payouts = len([line for line in self.payout_lines if line.status_class == PAID])
@@ -93,8 +98,12 @@ class OpenPayout(Document):
 		self.update(values)
 
 	def on_trash(self):
-		if self.status not in ("Draft", "Cancelled"):
-			frappe.throw(_("Only Draft or Cancelled payouts can be deleted. Payouts are an audit trail."))
+		# A payout cancelled after Initiate has a batch at the bank (only the OTP was never sent), so it
+		# stays as the record of that batch. Only a payout that never got a batch id can be deleted.
+		if self.status not in ("Draft", "Cancelled") or self.merchant_transfer_batch_id:
+			frappe.throw(
+				_("Only a payout that was never sent to the bank can be deleted. Payouts are an audit trail.")
+			)
 
 	def stored(self) -> "OpenPayout":
 		"""The payout as stored, locked. Document actions never act on the copy the browser sent."""
@@ -136,6 +145,7 @@ class OpenPayout(Document):
 
 	@frappe.whitelist()
 	def get_otp_requirements(self) -> dict:
+		# get_doc, not self: the browser can send its own copy of the payout with the call.
 		doc = frappe.get_doc(self.doctype, self.name)
 		requirements = get_provider().otp_requirements(doc)
 		return {

@@ -46,6 +46,8 @@ SUBMIT_PATH = "/v1/connected_banking/transfer/submit"
 STATUS_PATH = "/v1/connected_banking/transfer"
 
 STATEMENT_PENDING_CODE = "OPN_CB_ST_006"
+# The answer to a wrong OTP, seen in the sandbox: HTTP 422, {"code": "OPN_CB_FT_017", "message": "Invalid OTP"}.
+INVALID_OTP_CODE = "OPN_CB_FT_017"
 STATEMENT_UNKNOWN_REQUEST_CODE = "OPN_CB_ST_005"
 
 # Open's Transaction Types sheet.
@@ -55,6 +57,10 @@ ICICI = 1
 BULK_BANKS = frozenset({1, 3, 12})  # ICICI, YES, Axis CIB
 BENEFICIARY_REQUIRED_BANKS = frozenset({103})  # Axis RIB
 LEI_THRESHOLD = 500_000_000  # INR 50 crore, applied to the batch total
+# RBI limits per transfer, in INR: RTGS is for 2 lakh and more, IMPS for up to 5 lakh. NEFT has none.
+# Open Settings can change them; these apply when the setting is empty.
+RTGS_MINIMUM = 200_000
+IMPS_MAXIMUM = 500_000
 
 # Only the ids Open's spec and its API sample agree on; other banks are named from the IFSC prefix.
 PARTNER_BANKS = {1: "ICICI", 3: "YES", 12: "AXIS"}
@@ -305,6 +311,7 @@ class OpenProvider(BankingProvider):
 				_("{0} is only available from an ICICI debit account.").format(payout.transaction_type)
 			)
 		for idx, line in enumerate(lines, start=1):
+			self.validate_line_amount(payout.transaction_type, idx, flt(line.amount))
 			if bank_id in BENEFICIARY_REQUIRED_BANKS:
 				if not line.open_beneficiary_id:
 					frappe.throw(
@@ -324,6 +331,29 @@ class OpenProvider(BankingProvider):
 					_(
 						"Row {0}: the IFSC looks invalid (for example ICIC0000000). Correct it on the party's Bank Account."
 					).format(idx)
+				)
+
+	def is_otp_refusal(self, exc: BankingProviderError) -> bool:
+		return exc.code == INVALID_OTP_CODE
+
+	def validate_line_amount(self, transaction_type: str, idx: int, amount: float) -> None:
+		"""The bank rejects a transfer outside these limits; refuse it on save and before it is sent."""
+		settings = frappe.get_cached_doc("Open Settings")
+		if transaction_type == "RTGS":
+			minimum = flt(settings.rtgs_minimum) or RTGS_MINIMUM
+			if amount < minimum:
+				frappe.throw(
+					_("Row {0}: RTGS is for {1} or more. Use NEFT or IMPS for this amount.").format(
+						idx, fmt_money(minimum, currency="INR")
+					)
+				)
+		if transaction_type == "IMPS":
+			maximum = flt(settings.imps_maximum) or IMPS_MAXIMUM
+			if amount > maximum:
+				frappe.throw(
+					_("Row {0}: IMPS is for up to {1}. Use NEFT or RTGS for this amount.").format(
+						idx, fmt_money(maximum, currency="INR")
+					)
 				)
 
 	def otp_requirements(self, payout) -> OtpRequirements:

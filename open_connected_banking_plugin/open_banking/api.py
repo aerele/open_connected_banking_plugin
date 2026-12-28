@@ -2,7 +2,6 @@
 
 import frappe
 from frappe import _
-from frappe.query_builder.functions import Sum
 from frappe.utils import flt
 
 from open_connected_banking_plugin.open_banking.providers import get_provider
@@ -48,7 +47,7 @@ def fetch_statement(open_bank_account: str, from_date: str, to_date: str) -> dic
 @frappe.whitelist()
 def retry_pending_statements() -> dict:
 	frappe.has_permission("Open Statement Request", "write", throw=True)
-	return statements.poll_pending_requests()
+	return statements.poll_pending_requests(as_user=True)
 
 
 @frappe.whitelist()
@@ -108,20 +107,29 @@ def get_outstanding_bills(supplier: str, company: str, currency: str, payout: st
 					"available": available,
 				}
 			)
-	entry = frappe.qb.DocType("Payment Entry")
-	advance = (
-		frappe.qb.from_(entry)
-		.select(Sum(entry.unallocated_amount))
-		.where(
-			(entry.docstatus == 1)
-			& (entry.payment_type == "Pay")
-			& (entry.party_type == "Supplier")
-			& (entry.party == supplier)
-			& (entry.company == company)
-		)
-		.run()
+	return {"bills": bills, "unallocated_advance": _unallocated_advance(supplier, company)}
+
+
+def _unallocated_advance(supplier: str, company: str) -> float:
+	"""Advances paid to the supplier and not yet allocated, from the Payment Entries this user may read
+	(get_list). A user who cannot read Payment Entries sees none. Only entries with an unallocated
+	amount are read, so the list stays short."""
+	if not frappe.has_permission("Payment Entry", "read"):
+		return 0
+	advances = frappe.get_list(
+		"Payment Entry",
+		filters={
+			"docstatus": 1,
+			"payment_type": "Pay",
+			"party_type": "Supplier",
+			"party": supplier,
+			"company": company,
+			"unallocated_amount": [">", 0],
+		},
+		pluck="unallocated_amount",
+		limit=0,
 	)
-	return {"bills": bills, "unallocated_advance": (advance[0][0] if advance else 0) or 0}
+	return flt(sum(flt(amount) for amount in advances))
 
 
 @frappe.whitelist()

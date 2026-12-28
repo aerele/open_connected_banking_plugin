@@ -241,6 +241,33 @@ class TestOpenProvider(OpenTestCase):
 		with self.assertRaisesRegex(frappe.ValidationError, "Beneficiary ID"):
 			provider.validate_payout(self.payout(), SimpleNamespace(partner_bank_id=103), [self.line()])
 
+	def test_rtgs_and_imps_amount_limits(self):
+		"""Review section 4: the bank rejects an RTGS under 2 lakh and an IMPS over 5 lakh."""
+		provider = OpenProvider()
+		account = SimpleNamespace(partner_bank_id=1)
+		provider.validate_payout(self.payout("RTGS"), account, [self.line(amount=open_provider.RTGS_MINIMUM)])
+		with self.assertRaisesRegex(frappe.ValidationError, "RTGS is for"):
+			provider.validate_payout(self.payout("RTGS"), account, [self.line(amount=199_999)])
+		provider.validate_payout(self.payout("IMPS"), account, [self.line(amount=open_provider.IMPS_MAXIMUM)])
+		with self.assertRaisesRegex(frappe.ValidationError, "IMPS is for up to"):
+			provider.validate_payout(self.payout("IMPS"), account, [self.line(amount=500_001)])
+		provider.validate_payout(self.payout("NEFT"), account, [self.line(amount=10_000_000)])
+
+	def test_amount_limits_come_from_open_settings(self):
+		provider = OpenProvider()
+		frappe.db.set_single_value("Open Settings", {"rtgs_minimum": 300_000, "imps_maximum": 100_000})
+		frappe.clear_document_cache("Open Settings", "Open Settings")
+		self.addCleanup(frappe.clear_document_cache, "Open Settings", "Open Settings")
+		with self.assertRaisesRegex(frappe.ValidationError, "RTGS is for"):
+			provider.validate_line_amount("RTGS", 1, 250_000)
+		with self.assertRaisesRegex(frappe.ValidationError, "IMPS is for up to"):
+			provider.validate_line_amount("IMPS", 1, 150_000)
+		# Empty settings fall back to the RBI limits.
+		frappe.db.set_single_value("Open Settings", {"rtgs_minimum": 0, "imps_maximum": 0})
+		frappe.clear_document_cache("Open Settings", "Open Settings")
+		provider.validate_line_amount("RTGS", 1, open_provider.RTGS_MINIMUM)
+		provider.validate_line_amount("IMPS", 1, open_provider.IMPS_MAXIMUM)
+
 	def test_icici_otp_inputs(self):
 		provider = OpenProvider()
 		with self.assertRaisesRegex(frappe.ValidationError, "transaction token"):

@@ -28,8 +28,15 @@ jobs:
       fail-fast: false
       matrix:
         frappe-branch: [version-16, develop]
+        hrms: [false]
+        include:
+          # HRMS is optional; this extra job installs it so the Expense Claim tests run instead of
+          # skipping. It sets hrms to true, which no job above has, so GitHub adds a third job and the
+          # plain develop job stays.
+          - frappe-branch: develop
+            hrms: true
 
-    name: Python Unit Tests (${{ matrix.frappe-branch }})
+    name: Python Unit Tests (${{ matrix.frappe-branch }}${{ matrix.hrms && ', HRMS' || '' }})
 
     services:
       mysql:
@@ -78,6 +85,7 @@ jobs:
         run: bash ${GITHUB_WORKSPACE}/.github/helper/install.sh
         env:
           FRAPPE_BRANCH: ${{ matrix.frappe-branch }}
+          INSTALL_HRMS: ${{ matrix.hrms && '1' || '' }}
 
       - name: Run Tests
         run: cd ~/frappe-bench/ && bench --site test_site run-parallel-tests --app open_connected_banking_plugin --total-builds 1 --build-number 0
