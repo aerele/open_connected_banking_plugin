@@ -68,6 +68,11 @@ MAX_OTP_REJECTIONS = 3
 # A bank can return a payment after reporting it paid, so settled payouts are checked again for
 # this long after the OTP was submitted.
 RETURN_WATCH_DAYS = 7
+# Open documents no rate limit (review of #5 and #6). The check runs each hour for the first day after
+# the OTP, then once a day: about 30 calls to Open per payout instead of 168. A Refresh Status by a
+# user counts as the day's check. 23 hours, not 24, so the hourly job's drift does not skip a day.
+HOURLY_RECHECK_HOURS = 24
+DAILY_RECHECK_HOURS = 23
 RECHECKED_STATES = ("Completed", "Partially Completed")
 REMARKS_RE = re.compile(r"[^A-Za-z0-9 /-]")
 
@@ -1001,15 +1006,22 @@ def poll_in_flight() -> None:
 
 
 def recheck_settled() -> None:
-	"""Check recently settled payouts again, for payments the bank returned."""
-	since = add_to_date(now_datetime(), days=-RETURN_WATCH_DAYS)
+	"""Check recently settled payouts again, for payments the bank returned: each hour in the first
+	day after the OTP, then once a day until RETURN_WATCH_DAYS."""
+	now = now_datetime()
+	# get_all: the scheduler runs as Administrator; each payout is read by its own job.
 	names = frappe.get_all(
 		DOCTYPE,
 		filters={
 			"status": ["in", list(RECHECKED_STATES)],
 			"merchant_transfer_batch_id": ["is", "set"],
-			"submitted_at": [">=", since],
+			"submitted_at": [">=", add_to_date(now, days=-RETURN_WATCH_DAYS)],
 		},
+		or_filters=[
+			["submitted_at", ">=", add_to_date(now, hours=-HOURLY_RECHECK_HOURS)],
+			["last_checked_at", "is", "not set"],
+			["last_checked_at", "<=", add_to_date(now, hours=-DAILY_RECHECK_HOURS)],
+		],
 		pluck="name",
 	)
 	for name in names:

@@ -2,7 +2,12 @@
 
 All notable changes to this app. Each entry names the pull request.
 
-## Unreleased: #6
+## Unreleased: #8
+
+### Changed
+- Settled payouts are checked for returned payments each hour for the first day after the OTP, then once a day until day 7: about 30 calls to Open per payout instead of 168.
+
+## 2026-12-28: #6
 
 ### Fixed
 - Small problems from the code review (#2, section 4, listed again in #7): permission checks on Draft save, statement matching and the supplier advance; escaped Open's text in the payout form; the OTP is hidden and limited to 3 refusals; RTGS and IMPS amount limits, checked on save and set in Open Settings; the Payment Entry is dated when the OTP was submitted, or today if ERPNext refuses that date; a payout that reached the bank cannot be deleted; the reconciliation report needs a date range of at most a year; indexes on payout and statement status and the bank reference; one Open Bank Account per ERPNext Bank Account in the database.
