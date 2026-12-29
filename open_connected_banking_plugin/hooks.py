@@ -12,6 +12,9 @@ use_json_request_body = True
 export_python_type_annotations = True
 require_type_annotated_api_methods = True
 
+# Open's webhooks carry a Basic header that Frappe would read as its own login; see webhooks.py.
+before_request = ["open_connected_banking_plugin.open_banking.webhooks.before_request"]
+
 after_install = "open_connected_banking_plugin.install.add_indexes"
 after_migrate = "open_connected_banking_plugin.install.add_indexes"
 

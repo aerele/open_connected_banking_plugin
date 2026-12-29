@@ -4,16 +4,21 @@
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import cint, now_datetime
+from frappe.utils import cint, get_url, now_datetime
 
 from open_connected_banking_plugin.open_banking.open_provider import OpenProvider
 from open_connected_banking_plugin.open_banking.providers import BankingProviderError
 from open_connected_banking_plugin.open_banking.utils import sandbox_enabled
+from open_connected_banking_plugin.open_banking.webhooks import WEBHOOK_METHOD
 
 SANDBOX_KEY_PREFIX = "sb_"
 
 
 class OpenSettings(Document):
+	@property
+	def webhook_url(self) -> str:
+		return get_url(f"/api/method/{WEBHOOK_METHOD}")
+
 	def onload(self):
 		self.set_onload("sandbox", sandbox_enabled())
 
