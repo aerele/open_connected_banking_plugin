@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
-from frappe.utils import add_days, flt, formatdate, getdate, today
+from frappe.utils import add_days, add_to_date, flt, formatdate, getdate, today
 
 from open_connected_banking_plugin.open_banking.api import refresh_payouts
 from open_connected_banking_plugin.open_banking.open_provider import OpenProvider
@@ -886,6 +886,30 @@ class TestPayouts(IntegrationTestCase):
 		frappe.db.set_value("Open Payout", payout.name, "submitted_at", old, update_modified=False)
 		payouts.recheck_settled()
 		self.assertNotIn(payout.name, self.run_refresh_jobs())
+
+	def test_settled_payouts_are_rechecked_daily_after_the_first_day(self):
+		"""Review of #5: one call per settled payout each hour for 7 days may be above Open's limit."""
+		payout = self.submit(self.initiate(self.make_payout(fixtures.make_invoice(500))))
+		self.assertIn(payout.status, payouts.RECHECKED_STATES)
+		now = frappe.utils.now_datetime()
+
+		def rechecked(submitted_hours_ago, checked_hours_ago):
+			checked = add_to_date(now, hours=-checked_hours_ago) if checked_hours_ago is not None else None
+			frappe.db.set_value(
+				"Open Payout",
+				payout.name,
+				{"submitted_at": add_to_date(now, hours=-submitted_hours_ago), "last_checked_at": checked},
+				update_modified=False,
+			)
+			self.enqueued.reset_mock()
+			payouts.recheck_settled()
+			# Only which payouts are queued matters here; the jobs themselves are not run.
+			return any(c.kwargs.get("name") == payout.name for c in self.enqueued.call_args_list)
+
+		self.assertTrue(rechecked(5, 1), "first day: every hour")
+		self.assertFalse(rechecked(48, 1), "after the first day: not again within the day")
+		self.assertTrue(rechecked(48, 23), "after the first day: once a day")
+		self.assertTrue(rechecked(48, None), "never checked")
 
 	# ---- review 2.7: one line per group of bills
 

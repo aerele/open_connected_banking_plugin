@@ -68,7 +68,7 @@ The **Open Payout Reconciliation** report needs a date range of at most one year
 |---|---|
 | 5 minutes | Poll in-flight payouts, one background job per payout |
 | 10 minutes | Poll pending statement requests |
-| Hour | Refresh balances; check payouts settled in the last 7 days for payments the bank returned |
+| Hour | Refresh balances; check settled payouts for payments the bank returned: each hour in the first day after the OTP, then once a day until day 7 |
 | Day | Sync accounts, delete old API logs |
 
 Scheduled sync runs only when **Enable Scheduled Sync** is checked in Open Settings. API logs older than **API Log Retention (days)** in Open Settings are deleted daily (0 keeps them). Logs of the calls that move money (initiate and submit) are written straight to the database, in the same transaction as the payout's new state, and the daily purge never deletes them. If the background job fails after the bank call, that log row is rolled back with the rest of the job; the payout keeps its batch id, saved before the call, so Refresh Status still finds the batch at Open.
