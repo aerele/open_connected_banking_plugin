@@ -177,6 +177,40 @@ class TestWebhooks(IntegrationTestCase):
 		call = next(c for c in self.enqueued.call_args_list if c.args[0] is payouts.refresh_job)
 		self.assertTrue(call.kwargs["settled"])
 
+	def test_sandbox_event_with_its_category_is_handled(self):
+		"""The body the Open sandbox sent on 2026-12-30 (ids and numbers replaced): the step is in `event`, the
+		type in `event_category`."""
+		name = self.make_payout()
+		batch_id = frappe.db.get_value("Open Payout", name, "merchant_transfer_batch_id")
+		self.enqueued.reset_mock()
+		payload = {
+			"bank_account_id": "00000000-0000-4000-8000-000000000001",
+			"event": "fund_transfer_batch_request_initiated",
+			"event_category": "fund_transfer",
+			"merchant_transfer_batch_id": batch_id,
+			"payouts": [
+				{
+					"amount": "1500.00",
+					"bank_account_number": "000000001234",
+					"bank_status_code": "",
+					"bank_txn_ref_id": "",
+					"error": None,
+					"ifsc": "ICIC0000001",
+					"merchant_txn_ref_id": "SUCC_REF-1",
+					"message": None,
+					"open_beneficiary_id": "00000000-0000-4000-8000-000000000002",
+					"open_txn_id": "testtxn0000001",
+					"remarks": "",
+					"status": "success",
+					"vendor_name": "Open Sandbox Employee",
+				}
+			],
+			"sub_merchant_id": "SM1",
+		}
+		self.assertEqual(self.deliver(payload), {"status": "queued"})
+		self.assertEqual(self.queued(payouts.refresh_job), [name])
+		self.assertEqual(self.logged()["endpoint"], "webhook fund_transfer_batch_request_initiated")
+
 	def test_bad_signature_is_refused(self):
 		name = self.make_payout()
 		batch_id = frappe.db.get_value("Open Payout", name, "merchant_transfer_batch_id")

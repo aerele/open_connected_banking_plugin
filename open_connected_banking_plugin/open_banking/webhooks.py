@@ -3,7 +3,8 @@
 
 """Webhooks from Open.
 
-Open posts `fund_transfer` when payouts of a batch reach a final state, and `statement` when an HDFC
+Open posts `fund_transfer` events for a batch (the sandbox sends one as soon as the batch is
+initiated, and the docs say one when payouts reach a final state), and `statement` when an HDFC
 statement is ready. Each request is signed: `X-Webhook-Signature` is the HMAC-SHA256 hex digest of
 the raw body, with the signing secret Open shows next to the webhook URL in its dashboard.
 
@@ -115,10 +116,14 @@ def receive() -> dict:
 	frappe.set_user("Administrator")  # nosemgrep: rules.security.frappe-setuser
 	try:
 		event = str(payload.get("event") or "")
+		# Open's docs give the event as `fund_transfer`. The sandbox sends the step in `event`
+		# ("fund_transfer_batch_request_initiated") and the type in `event_category`
+		# ("fund_transfer"), seen on 2026-12-30. Either form is read.
+		category = str(payload.get("event_category") or event)
 		if str(payload.get("sub_merchant_id") or "").strip() != (settings.sub_merchant_id or "").strip():
 			outcome = "ignored: another sub-merchant"
 		else:
-			handler = HANDLERS.get(event)
+			handler = HANDLERS.get(category)
 			outcome = handler(payload) if handler else "ignored: unknown event"
 		_log(payload, 200, outcome, event=event, log_body=cint(settings.log_request_bodies))
 	finally:
