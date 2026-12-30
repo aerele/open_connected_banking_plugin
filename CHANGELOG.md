@@ -2,7 +2,12 @@
 
 All notable changes to this app. Each entry names the pull request.
 
-## Unreleased: #9
+## Unreleased: #11
+
+### Fixed
+- Webhooks from Open were ignored: the sandbox sends the type in `event_category` ("fund_transfer") and the step in `event` ("fund_transfer_batch_request_initiated"), not `"event": "fund_transfer"` as in the docs. The receiver now reads `event_category`, then `event` (#10).
+
+## 2026-12-30: #9
 
 ### Added
 - Open's `fund_transfer` and `statement` webhooks. A signed webhook queues the status check of its payout or statement request at once; polling stays as the fallback. New fields in Open Settings: Webhook URL and Webhook Signing Secret.
