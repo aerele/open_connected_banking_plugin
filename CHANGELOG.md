@@ -2,7 +2,12 @@
 
 All notable changes to this app. Each entry names the pull request.
 
-## Unreleased: #8
+## Unreleased: #9
+
+### Added
+- Open's `fund_transfer` and `statement` webhooks. A signed webhook queues the status check of its payout or statement request at once; polling stays as the fallback. New fields in Open Settings: Webhook URL and Webhook Signing Secret.
+
+## 2026-12-29: #8
 
 ### Changed
 - Settled payouts are checked for returned payments each hour for the first day after the OTP, then once a day until day 7: about 30 calls to Open per payout instead of 168.

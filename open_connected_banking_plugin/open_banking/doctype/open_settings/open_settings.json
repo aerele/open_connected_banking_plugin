@@ -20,6 +20,9 @@
   "imps_maximum",
   "auto_sync_enabled",
   "log_retention_days",
+  "webhooks_section",
+  "webhook_url",
+  "webhook_signing_secret",
   "logging_section",
   "log_request_bodies",
   "log_response_bodies",
@@ -119,6 +122,26 @@
    "label": "API Log Retention (days)"
   },
   {
+   "collapsible": 1,
+   "fieldname": "webhooks_section",
+   "fieldtype": "Section Break",
+   "label": "Webhooks"
+  },
+  {
+   "fieldname": "webhook_url",
+   "fieldtype": "Data",
+   "is_virtual": 1,
+   "label": "Webhook URL",
+   "read_only": 1,
+   "description": "Enter this URL in Open's dashboard, under Webhook Configuration. It must be reachable from the internet over HTTPS."
+  },
+  {
+   "fieldname": "webhook_signing_secret",
+   "fieldtype": "Password",
+   "label": "Webhook Signing Secret",
+   "description": "Shown by Open next to the webhook URL. It is not the Secret Key. Without it, webhooks are refused and the app relies on polling."
+  },
+  {
    "fieldname": "logging_section",
    "fieldtype": "Section Break",
    "label": "Logging"
@@ -159,7 +182,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-28 15:00:00.000000",
+ "modified": "2026-12-29 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Open Banking",
  "name": "Open Settings",

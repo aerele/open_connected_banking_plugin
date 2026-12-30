@@ -199,6 +199,27 @@ def poll_request(name: str) -> str:
 	return request.status
 
 
+def enqueue_poll(name: str) -> None:
+	"""Check one asynchronous request in the background (Open's `statement` webhook)."""
+	frappe.enqueue(
+		poll_job,
+		queue="long",
+		timeout=3600,
+		job_id=f"open_statement_poll::{name}",
+		deduplicate=True,
+		name=name,
+	)
+
+
+def poll_job(name: str) -> None:
+	try:
+		frappe.db.savepoint("statement_poll")
+		poll_request(name)
+	except Exception as exc:
+		rollback_after(exc, "statement_poll")
+		frappe.log_error(title=_("Statement request poll failed: {0}").format(name))
+
+
 def poll_pending_requests(as_user: bool = False) -> dict:
 	"""Poll every Pending asynchronous request. The scheduler polls all of them; a user (`as_user`)
 	only those they can read."""
